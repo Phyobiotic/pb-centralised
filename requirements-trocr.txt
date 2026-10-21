@@ -1,0 +1,6 @@
+# Optional: transformer handwriting OCR (much better on names and free text).
+# Install after requirements.txt:  pip install -r requirements-trocr.txt
+# CPU-only torch is fine:  pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.2
+transformers>=4.40
+sentencepiece>=0.2

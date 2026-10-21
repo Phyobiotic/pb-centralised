@@ -1,0 +1,9 @@
+# Student data, photos, accounts and models never go in git
+/data/
+.env
+new-passwords.csv
+.venv/
+__pycache__/
+*.pyc
+backend/ocr/templates/*_check.png
+*.log

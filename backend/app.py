@@ -1,0 +1,1001 @@
+"""RIPB Hub web server: JSON API under /api, the site itself from /frontend.
+
+Run:  python -m backend.serve      (or run.bat)
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import re
+from datetime import date, timedelta
+from pathlib import Path
+
+import numpy as np
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from . import auth, config, db, importers, mailer, vwts
+from .auth import MANAGERS, VWTS_ALL, require
+
+log = logging.getLogger("pb")
+FRONTEND = config.ROOT / "frontend"
+MAX_UPLOAD = 15 * 1024 * 1024
+SLIP_TYPES = ["Attire", "Hair", "Electronics Usage", "Others"]
+STATUSES = ["Awaiting slip", "Submitted", "Under review", "Processed", "Rejected"]
+OPEN = ("Submitted", "Under review")   # waiting on a teacher
+
+
+def err(msg, code=400):
+    return JSONResponse({"error": msg}, status_code=code)
+
+
+async def body(request: Request) -> dict:
+    try:
+        data = await request.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def s(v, n=500) -> str:
+    return str(v or "").strip()[:n]
+
+
+def who(st: dict | None) -> str:
+    return f"{st['name']} ({st['reg']}) {st['class']}" if st else "Unknown student"
+
+
+def student(con, sid):
+    return db.one(con.execute("SELECT * FROM students WHERE id = ?", (sid,)))
+
+
+def site_url(request: Request) -> str:
+    return str(request.base_url).rstrip("/")
+
+
+# ---------------- public ----------------
+
+async def public_home(request: Request):
+    today = date.today().isoformat()
+    signed_in = auth.current_user(request) is not None
+    with db.tx() as con:
+        news = db.rows(con.execute("SELECT * FROM news ORDER BY date DESC LIMIT 5"))
+        q = "SELECT * FROM events WHERE date >= ?" + ("" if signed_in else " AND public = 1") + " ORDER BY date LIMIT 50"
+        events = db.rows(con.execute(q, (today,)))
+    return JSONResponse({"news": news, "events": events})
+
+
+# ---------------- auth ----------------
+
+async def login(request: Request):
+    b = await body(request)
+    email, pw = s(b.get("email"), 200).lower(), str(b.get("password") or "")
+    if auth.too_many_attempts(email):
+        return err("Too many attempts. Wait 15 minutes and try again.", 429)
+    with db.tx() as con:
+        u = db.one(con.execute("SELECT * FROM users WHERE email = ? AND active = 1", (email,)))
+    if not u or not auth.verify_password(pw, u["password_hash"]):
+        auth.record_fail(email)
+        return err("That email and password don't match.", 401)
+    request.session.clear()
+    request.session["uid"] = u["id"]
+    return JSONResponse({"ok": True})
+
+
+async def logout(request: Request):
+    request.session.clear()
+    return JSONResponse({"ok": True})
+
+
+async def me(request: Request):
+    u = auth.current_user(request)
+    return JSONResponse({"user": u})
+
+
+@require()
+async def change_password(request: Request):
+    b = await body(request)
+    u = request.state.user
+    with db.tx() as con:
+        row = db.one(con.execute("SELECT password_hash FROM users WHERE id = ?", (u["id"],)))
+        if not auth.verify_password(str(b.get("current") or ""), row["password_hash"]):
+            return err("Your current password is wrong.")
+        new = str(b.get("new") or "")
+        if p := auth.password_problem(new):
+            return err(p)
+        con.execute("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?", (auth.hash_password(new), u["id"]))
+    return JSONResponse({"ok": True})
+
+
+# ---------------- dashboard ----------------
+
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def _term_start(con) -> date | None:
+    v = db.settings(con).get("term_start") or ""
+    try:
+        d = date.fromisoformat(v)
+        return d - timedelta(days=d.weekday())        # always count weeks from a Monday
+    except ValueError:
+        return None
+
+
+def term_week(con, d: date) -> int | None:
+    t = _term_start(con)
+    return (d - t).days // 7 + 1 if t and d >= t else None
+
+
+def _slot_time(slot: str) -> str:
+    """'0900-0920' -> '9:00–9:20'; anything else is shown as written."""
+    m = re.fullmatch(r"\s*(\d{1,2}):?(\d{2})\s*[-–]\s*(\d{1,2}):?(\d{2})\s*", slot or "")
+    return f"{int(m[1])}:{m[2]}–{int(m[3])}:{m[4]}" if m else (slot or "")
+
+
+def my_duties(con, u: dict, start: date, end: date) -> dict:
+    """The signed-in prefect's duties on each school day from start to end (inclusive), as real dates.
+    Morning duty and duty IC are by roster week, so they need the term start; break duty repeats every
+    week on its weekday, limited to the roster's weeks when the term start is known."""
+    from .ocr.match import name_sim
+    mine = lambda n: name_sim(n, u["name"]) >= 0.88 or name_sim(u["name"], n) >= 0.88
+    posts = [p for p in db.rows(con.execute("SELECT kind, week, location, prefect_name FROM roster_posts")) if mine(p["prefect_name"])]
+    ics = [i for i in db.rows(con.execute("SELECT week, prefect_name FROM roster_ic")) if mine(i["prefect_name"])]
+    brk = [x for x in db.rows(con.execute("SELECT day, slot, location, prefect_name FROM roster_break")) if mine(x["prefect_name"])]
+    weeks = [r[0] for r in con.execute("SELECT week FROM roster_posts UNION SELECT week FROM roster_ic")]
+    last_week = max(weeks) if weeks else None
+    known = _term_start(con) is not None
+    out = []
+    d = start
+    while d <= end:
+        if d.weekday() < 5:
+            wk = term_week(con, d)
+            if known and wk is not None and (last_week is None or wk <= last_week):
+                for p in posts:
+                    if p["week"] == wk:
+                        out.append({"date": d.isoformat(), "time": "Morning", "sort": "0", "duty": "RS morning duty" if p["kind"] == "rs" else "PIT morning duty", "where": p["location"]})
+                for i in ics:
+                    if i["week"] == wk:
+                        out.append({"date": d.isoformat(), "time": "Morning", "sort": "0", "duty": "Morning duty IC", "where": "All posts"})
+            if not known or (wk is not None and (last_week is None or wk <= last_week)):
+                for x in brk:
+                    if x["day"] == DAYS[d.weekday()]:
+                        out.append({"date": d.isoformat(), "time": _slot_time(x["slot"]), "sort": x["slot"], "duty": "Break duty", "where": x["location"]})
+        d += timedelta(days=1)
+    out.sort(key=lambda r: (r["date"], r["sort"]))
+    for r in out:
+        r.pop("sort")
+        if r["where"].strip().lower() == r["duty"].lower():   # some roster rows name the post "Break duty"
+            r["where"] = ""
+    return {"duties": out, "needs_term_start": not known and bool(posts or ics), "on_roster": bool(posts or ics or brk)}
+
+
+def _events_between(con, start: str, end: str, signed_in: bool) -> list[dict]:
+    q = ("SELECT * FROM events WHERE date <= ? AND COALESCE(NULLIF(end_date, ''), date) >= ?" +
+         ("" if signed_in else " AND public = 1") + " ORDER BY date, COALESCE(time, '')")
+    return db.rows(con.execute(q, (end, start)))
+
+
+@require()
+async def dashboard(request: Request):
+    u = request.state.user
+    t = date.today()
+    with db.tx() as con:
+        out = {"today": t.isoformat(), "week": term_week(con, t)}
+        if u["role"] != "teacher":
+            out.update(my_duties(con, u, t, t + timedelta(days=13)))
+            out["my_slips"] = db.rows(con.execute(   # this prefect's recent bookings and where each one is
+                """SELECT b.id, b.offence, b.type, b.status, b.date, b.notes, b.reviewed_at, s.name, s.class, s.reg FROM bookings b
+                   JOIN students s ON s.id = b.student_id WHERE b.prefect_id = ? AND b.status != 'Awaiting slip'
+                   AND (b.status IN ('Submitted','Under review') OR b.updated_at >= ?) ORDER BY b.updated_at DESC LIMIT 6""",
+                (u["id"], (t - timedelta(days=21)).isoformat())))
+            out["my_awaiting_slip"] = db.rows(con.execute(
+                """SELECT b.id, b.offence, b.status, s.name, s.class, s.reg FROM bookings b JOIN students s ON s.id = b.student_id
+                   WHERE b.prefect_id = ? AND b.status = 'Awaiting slip' ORDER BY b.created_at DESC""", (u["id"],)))
+        out["events"] = _events_between(con, t.isoformat(), (t + timedelta(days=20)).isoformat(), True)[:6]
+        out["news"] = db.rows(con.execute("SELECT * FROM news ORDER BY date DESC LIMIT 3"))
+        if u["role"] == "teacher":   # the processing queue is for teachers only
+            out["to_process"] = db.rows(con.execute(
+                """SELECT b.id, b.offence, b.type, b.status, b.date, s.name, s.class, s.reg FROM bookings b
+                   JOIN students s ON s.id = b.student_id WHERE b.status IN ('Submitted','Under review')
+                   ORDER BY b.created_at LIMIT 30"""))
+        if u["role"] in ("standards", "teacher"):   # who is one warning from a booking
+            st = db.settings(con)
+            near = []
+            for r in con.execute("SELECT DISTINCT student_id FROM warnings WHERE booking_id IS NULL AND voided = 0"):
+                lv = vwts.level(vwts.active(con, r[0]), st["vwts_rule"])
+                if lv["level"] >= 2:
+                    stu = student(con, r[0])
+                    if stu:
+                        near.append({**stu, **lv})
+            out["final_warnings"] = near[:20]
+    return JSONResponse(out)
+
+
+async def calendar(request: Request):
+    """Events (and, when signed in, your duties) between ?from= and ?to= (YYYY-MM-DD)."""
+    u = auth.current_user(request)
+    a, b = request.query_params.get("from", ""), request.query_params.get("to", "")
+    try:
+        da, dbb = date.fromisoformat(a), date.fromisoformat(b)
+    except ValueError:
+        return err("Give from and to dates.")
+    if dbb < da or (dbb - da).days > 62:
+        return err("Ask for up to two months at a time.")
+    with db.tx() as con:
+        out = {"events": _events_between(con, a, b, u is not None), "duties": []}
+        if u and u["role"] != "teacher":
+            out["duties"] = my_duties(con, u, da, dbb)["duties"]
+        ts = _term_start(con)
+        out["term_start"] = ts.isoformat() if ts else None
+    return JSONResponse(out)
+
+
+# ---------------- students ----------------
+
+@require()
+async def students_search(request: Request):
+    q = s(request.query_params.get("q"), 80)
+    with db.tx() as con:
+        rule = db.settings(con)["vwts_rule"]
+        m = re.fullmatch(r"([1-6][A-Za-z])\s*(\d{1,2})?", q)
+        if m:
+            args = [m.group(1).upper()]
+            sql = "SELECT * FROM students WHERE active = 1 AND class = ?"
+            if m.group(2):
+                sql += " AND reg = ?"
+                args.append(int(m.group(2)))
+            res = db.rows(con.execute(sql + " ORDER BY reg LIMIT 40", args))
+        elif len(q) >= 2:
+            res = db.rows(con.execute("SELECT * FROM students WHERE active = 1 AND name LIKE ? ORDER BY class, reg LIMIT 25", (f"%{q}%",)))
+            if not res:  # fuzzy fallback for misspellings
+                from .ocr.match import name_sim
+                allst = db.rows(con.execute("SELECT * FROM students WHERE active = 1"))
+                res = [x for _, x in sorted(((name_sim(q, x["name"]), x) for x in allst), key=lambda t: -t[0]) if _ > 0.7][:15]
+        else:
+            res = []
+        for r in res:
+            r.update(vwts.level(vwts.active(con, r["id"]), rule))
+    return JSONResponse({"students": res})
+
+
+@require()
+async def student_detail(request: Request):
+    sid = request.path_params["sid"]
+    u = request.state.user
+    with db.tx() as con:
+        stu = student(con, sid)
+        if not stu:
+            return err("Student not found.", 404)
+        rule = db.settings(con)["vwts_rule"]
+        stu.update(vwts.level(vwts.active(con, sid), rule))
+        ws = db.rows(con.execute("SELECT id, offence, date, prefect_name, location, note, booking_id FROM warnings WHERE student_id = ? AND voided = 0 ORDER BY date", (sid,)))
+        bq = "SELECT id, source, offence, type, date, status, prefect_name FROM bookings WHERE student_id = ?"
+        args = [sid]
+        if u["role"] != "teacher":
+            bq += " AND prefect_id = ?"
+            args.append(u["id"])
+        bs = db.rows(con.execute(bq + " ORDER BY date DESC", args))
+    return JSONResponse({"student": stu, "warnings": ws, "bookings": bs})
+
+
+@require(*VWTS_ALL)
+async def classes_tree(request: Request):
+    """Every active student with their counts and current VWTS level (the Students table), plus
+    level -> class -> students (the older tree view)."""
+    with db.tx() as con:
+        rows = db.rows(con.execute("""
+            SELECT s.id, s.class, s.reg, s.name,
+              (SELECT COUNT(*) FROM warnings w WHERE w.student_id = s.id AND w.voided = 0) AS warnings,
+              (SELECT COUNT(*) FROM bookings b WHERE b.student_id = s.id) AS bookings,
+              (SELECT MAX(d) FROM (SELECT MAX(date) AS d FROM warnings w WHERE w.student_id = s.id AND w.voided = 0
+                                   UNION ALL SELECT MAX(date) FROM bookings b WHERE b.student_id = s.id)) AS last_date
+            FROM students s WHERE s.active = 1 ORDER BY s.class, s.reg"""))
+        rule = db.settings(con)["vwts_rule"]
+        active = {}
+        for w in db.rows(con.execute("SELECT student_id, offence, date, created_at FROM warnings WHERE booking_id IS NULL AND voided = 0 ORDER BY date, created_at")):
+            active.setdefault(w["student_id"], []).append(w)
+    for r in rows:
+        lv = vwts.level(active.get(r["id"], []), rule)
+        r["level"], r["level_offence"] = lv["level"], lv["offence"]
+    tree = {}
+    for r in rows:
+        tree.setdefault(r["class"][0], {}).setdefault(r["class"], []).append(r)
+    return JSONResponse({"tree": tree, "students": rows})
+
+
+# ---------------- VWTS ----------------
+
+@require()
+async def warnings_list(request: Request):
+    u = request.state.user
+    mine = request.query_params.get("mine") == "1" or u["role"] not in VWTS_ALL
+    with db.tx() as con:
+        sql = """SELECT w.*, s.name, s.class, s.reg FROM warnings w JOIN students s ON s.id = w.student_id
+                 WHERE w.voided = 0""" + (" AND w.prefect_id = ?" if mine else "") + " ORDER BY w.date DESC, w.created_at DESC LIMIT 500"
+        res = db.rows(con.execute(sql, (u["id"],) if mine else ()))
+    return JSONResponse({"warnings": res})
+
+
+@require()
+async def warnings_preview(request: Request):
+    sid, off = request.query_params.get("student_id"), request.query_params.get("offence")
+    with db.tx() as con:
+        st = db.settings(con)
+        return JSONResponse({"after": vwts.level(vwts.active(con, sid), st["vwts_rule"], off), "rule": st["vwts_rule"]})
+
+
+@require("prefect", "exco")
+async def warnings_create(request: Request):
+    b = await body(request)
+    u = request.state.user
+    with db.tx() as con:
+        st = db.settings(con)
+        offences = st["offences"].split("|")
+        stu = student(con, s(b.get("student_id"), 60))
+        off = s(b.get("offence"), 60)
+        if not stu:
+            return err("Pick a student from the name list.")
+        if off not in offences:
+            return err("Pick an offence from the list.")
+        d = s(b.get("date"), 10) or date.today().isoformat()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+            return err("Date must be YYYY-MM-DD.")
+        act = vwts.active(con, stu["id"])
+        after = vwts.level(act, st["vwts_rule"], off)
+        wid = db.new_id()
+        con.execute("""INSERT INTO warnings(id, student_id, offence, date, prefect_id, prefect_name, location, note, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (wid, stu["id"], off, d, u["id"], u["name"], s(b.get("location"), 120), s(b.get("note"), 300), db.now()))
+        booking = None
+        if after["level"] >= 3:
+            used = vwts.counted_in_booking(act, st["vwts_rule"], off) + [{"id": wid, "offence": off, "date": d, "prefect_name": u["name"]}]
+            bid = db.new_id()
+            details = "\n".join(f"{w['date']} {w['offence']} (by {w['prefect_name']})" for w in used)
+            con.execute("""INSERT INTO bookings(id, source, student_id, offence, type, details, location, date, prefect_id, prefect_name,
+                           status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (bid, "vwts", stu["id"], f"3rd warning for {off}" if st["vwts_rule"] == "same" else "3rd warning",
+                         vwts.SLIP_TYPE.get(off, "Others"), details, s(b.get("location"), 120), d, u["id"], u["name"],
+                         "Awaiting slip", db.now(), db.now()))
+            con.executemany("UPDATE warnings SET booking_id = ? WHERE id = ?", [(bid, w["id"]) for w in used])
+            mailer.queue(con, st["teacher_ic_email"], f"VWTS booking: {who(stu)} · 3rd warning for {off}",
+                         f"{who(stu)} has reached 3 warnings{' for ' + off if st['vwts_rule'] == 'same' else ''}, so a booking was created.\n\n"
+                         f"Warnings:\n{details}\n\nA prefect needs to issue a booking slip for signing.\nReview: {site_url(request)}/#records", "vwts")
+            booking = {"id": bid}
+    return JSONResponse({"warning_id": wid, "level": after, "booking": booking})
+
+
+@require(*MANAGERS)
+async def warnings_void(request: Request):
+    wid = request.path_params["wid"]
+    with db.tx() as con:
+        w = db.one(con.execute("SELECT * FROM warnings WHERE id = ?", (wid,)))
+        if not w:
+            return err("Warning not found.", 404)
+        if w["booking_id"]:
+            return err("This warning is already part of a booking.")
+        con.execute("UPDATE warnings SET voided = 1 WHERE id = ?", (wid,))
+    return JSONResponse({"ok": True})
+
+
+# ---------------- booking slips ----------------
+
+def _save_upload(data: bytes, name: str) -> str:
+    p = config.UPLOAD_DIR / name
+    p.write_bytes(data)
+    return p.name
+
+
+@require("prefect", "exco")
+async def slip_read(request: Request):
+    """Analyse slip photos with the CV pipeline. Returns suggestions; nothing is booked yet."""
+    form = await request.form(max_part_size=MAX_UPLOAD)
+    front, back = form.get("front"), form.get("back")
+    if not front or not hasattr(front, "read"):
+        return err("Add a photo of the front of the slip.")
+    fb = await front.read()
+    bb = await back.read() if back and hasattr(back, "read") else None
+    if len(fb) > MAX_UPLOAD or (bb and len(bb) > MAX_UPLOAD):
+        return err("Photos must be under 15 MB.")
+    with db.tx() as con:
+        students = db.rows(con.execute("SELECT id, name, class, reg FROM students WHERE active = 1"))
+        context = _speller_context(con)
+    from .ocr.pipeline import analyze
+    try:
+        reading = await run_in_threadpool(analyze, fb, bb, students, context)
+    except ValueError as e:
+        return err(str(e))
+    rid = db.new_id()
+    crops = {k: v for k, v in reading.crops.items() if v is not None}
+    np.savez_compressed(config.UPLOAD_DIR / f"{rid}_crops.npz", **crops)
+    with db.tx() as con:
+        con.execute("INSERT INTO slip_reads(id, user_id, created_at, front_path, back_path, crops_path, reading_json) VALUES (?,?,?,?,?,?,?)",
+                    (rid, request.state.user["id"], db.now(), _save_upload(fb, f"{rid}_front.jpg"),
+                     _save_upload(bb, f"{rid}_back.jpg") if bb else None, f"{rid}_crops.npz",
+                     json.dumps({k: v for k, v in reading.public().items() if k != "previews"})))
+    _save_lines(rid, reading.lines)
+    out = reading.public()
+    out["read_id"] = rid
+    return JSONResponse(out)
+
+
+def _save_lines(rid: str, lines: dict):
+    """Keep every clean line image with what the reader read, for the 'Teach the reader' page and training."""
+    from .ocr import dataset
+    try:
+        with db.tx() as con:
+            for field, items in lines.items():
+                for i, (img, fixed, raw) in enumerate(items):
+                    lid = db.new_id()
+                    dataset.save_line(f"{lid}.png", img)
+                    con.execute("INSERT INTO ocr_lines(id, read_id, field, idx, file, guess, fixed, status, split, created_at, updated_at)"
+                                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                (lid, rid, field, i, f"{lid}.png", raw or "", fixed or "", "new", dataset.split_for(lid), db.now(), db.now()))
+    except Exception as e:   # training data is a bonus: never break a slip read over it
+        log.warning("couldn't save line images: %s", e)
+
+
+def _label_lines(con, rid: str, bid: str, confirmed: dict):
+    """Give the slip's line images the text the prefect confirmed (status 'auto': good enough to train on,
+    not checked by exco). Names aren't labelled here: the name list spells them differently from the slip."""
+    from .ocr import dataset
+    rows = db.rows(con.execute("SELECT id, field, idx, COALESCE(NULLIF(fixed, ''), guess) AS guess, status FROM ocr_lines"
+                               " WHERE read_id = ? ORDER BY field, idx", (rid,)))
+    for field in ("location", "offence", "details"):
+        mine = [r for r in rows if r["field"] == field]
+        text = (confirmed.get(field) or "").strip()
+        if not mine or not text:
+            continue
+        conf = [l.strip() for l in text.split("\n") if l.strip()]
+        # Only when the typed text plausibly is what the line shows (a prefect may type a shorter offence,
+        # or pick a known one): a wrong label teaches the reader wrong, an unsure line goes to exco instead.
+        labels = dataset.match_lines([r["guess"] or "" for r in mine], conf)
+        for r, label in zip(mine, labels):
+            if label and r["status"] != "verified":
+                con.execute("UPDATE ocr_lines SET text = ?, status = 'auto', booking_id = ?, updated_at = ? WHERE id = ?",
+                            (label, bid, db.now(), r["id"]))
+
+
+def _speller_context(con) -> dict:
+    """What prefects have written before, so the slip reader prefers those words and offences."""
+    rows = db.rows(con.execute("SELECT offence, details, location FROM bookings WHERE status != 'Rejected' "
+                               "ORDER BY created_at DESC LIMIT 3000"))
+    texts = [r[k] for r in rows for k in ("offence", "location") if r[k]]   # fields that repeat
+    free = [r["details"] for r in rows if r["details"]]                       # free text: words only
+    offences = [r["offence"] for r in rows if r["offence"] and len(r["offence"]) <= 120]
+    # the board's common phrases: offered first, and their words preferred (counted 3x, as if often booked)
+    phrases = [p.strip() for p in (db.settings(con).get("phrases") or "").splitlines() if p.strip()]
+    return {"texts": texts + phrases * 3, "free_texts": free, "offences": phrases + offences}
+
+
+def _learn_from(rid: str, bid: str, confirmed: dict):
+    """Save field crops + the text the prefect confirmed as OCR training data."""
+    from .ocr import dataset
+    p = config.UPLOAD_DIR / f"{rid}_crops.npz"
+    if not p.exists():
+        return
+    crops = np.load(p)
+    for field, text in confirmed.items():
+        if field in crops.files and text:
+            try:
+                dataset.save_example(bid, field, crops[field].astype(np.uint8), str(text))
+            except Exception as e:
+                log.warning("dataset save failed for %s: %s", field, e)
+
+
+@require("prefect", "exco")
+async def bookings_create(request: Request):
+    b = await body(request)
+    u = request.state.user
+    with db.tx() as con:
+        stu = student(con, s(b.get("student_id"), 60))
+        if not stu:
+            return err("Pick the offender from the name list.")
+        typ = s(b.get("type"), 40)
+        if typ not in SLIP_TYPES:
+            return err("Pick the offence type.")
+        rid = s(b.get("read_id"), 40)
+        read = db.one(con.execute("SELECT * FROM slip_reads WHERE id = ? AND user_id = ?", (rid, u["id"]))) if rid else None
+        sig = json.loads(read["reading_json"]).get("signature", {}) if read else {}
+        if read and not sig.get("present") and not b.get("signature_override"):
+            return err("No signature found on the slip. Get it signed, or tick that you've checked it is signed.")
+        fields = dict(offence=s(b.get("offence")), type=typ, details=s(b.get("details"), 3000), location=s(b.get("location"), 200),
+                      date=s(b.get("date"), 10), time=s(b.get("time"), 10), witness=s(b.get("witness"), 200))
+        attach = s(b.get("attach_to"), 40)
+        if attach:  # signed slip for a booking that VWTS created
+            bk = db.one(con.execute("SELECT * FROM bookings WHERE id = ? AND status = 'Awaiting slip'", (attach,)))
+            if not bk or bk["student_id"] != stu["id"]:
+                return err("That booking isn't waiting for a slip for this student.")
+            bid = attach
+            con.execute("""UPDATE bookings SET offence=COALESCE(NULLIF(?,''),offence), type=?, details=COALESCE(NULLIF(?,''),details),
+                           location=?, date=COALESCE(NULLIF(?,''),date), time=?, witness=?, signature_present=?, signature_ink=?,
+                           front_path=?, back_path=?, ocr_json=?, status='Submitted', updated_at=? WHERE id=?""",
+                        (fields["offence"], typ, fields["details"], fields["location"], fields["date"], fields["time"], fields["witness"],
+                         1 if sig.get("present") else (0 if read else None), sig.get("ink_ratio"),
+                         read["front_path"] if read else None, read["back_path"] if read else None,
+                         read["reading_json"] if read else None, db.now(), bid))
+        else:
+            bid = db.new_id()
+            con.execute("""INSERT INTO bookings(id, source, student_id, offence, type, details, location, date, time, prefect_id, prefect_name,
+                           witness, signature_present, signature_ink, front_path, back_path, ocr_json, status, created_at, updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (bid, "slip", stu["id"], fields["offence"], typ, fields["details"], fields["location"], fields["date"] or date.today().isoformat(),
+                         fields["time"], u["id"], u["name"], fields["witness"], 1 if sig.get("present") else (0 if read else None),
+                         sig.get("ink_ratio"), read["front_path"] if read else None, read["back_path"] if read else None,
+                         read["reading_json"] if read else None, "Submitted", db.now(), db.now()))
+        st = db.settings(con)
+        mailer.queue(con, st["teacher_ic_email"], f"New booking: {who(stu)} · {typ}",
+                     f"{who(stu)} was booked by {u['name']}" + (f" ({u['reg']}) {u['class']}" if u.get("class") else "") + ".\n\n"
+                     f"Offence: {fields['offence'] or '-'}\nType: {typ}\nWhere / when: {fields['location'] or '-'}, {fields['date']} {fields['time']}\n"
+                     f"Witness: {fields['witness'] or 'none'}\nSignature on slip: {'yes' if sig.get('present') else ('NOT FOUND, prefect confirmed' if read else 'no photo')}\n\n"
+                     f"Details:\n{fields['details'] or '-'}\n\nReview: {site_url(request)}/#records", "booking")
+        if read:
+            con.execute("DELETE FROM slip_reads WHERE id = ?", (rid,))
+    if read:
+        conf = {k: b.get(k) for k in ("offender_name", "offender_reg", "offender_class", "prefect_name", "prefect_reg", "prefect_class",
+                                      "witness_name", "witness_reg", "witness_class")}
+        conf.update(offender_name=stu["name"], offender_reg=stu["reg"], offender_class=stu["class"],
+                    location=fields["location"], offence=fields["offence"], details=fields["details"],
+                    date=b.get("date_as_written") or "", time=b.get("time_as_written") or "")
+        if u.get("name"):
+            conf.setdefault("prefect_name", u["name"])
+        await run_in_threadpool(_learn_from, rid, bid, conf)
+        try:
+            with db.tx() as con:
+                _label_lines(con, rid, bid, conf)
+        except Exception as e:
+            log.warning("couldn't label line images: %s", e)
+        (config.UPLOAD_DIR / f"{rid}_crops.npz").unlink(missing_ok=True)
+    return JSONResponse({"id": bid})
+
+
+def _booking_visible(u, b) -> bool:
+    return u["role"] == "teacher" or b["prefect_id"] == u["id"]
+
+
+@require()
+async def bookings_list(request: Request):
+    u = request.state.user
+    status = request.query_params.get("status")
+    with db.tx() as con:
+        sql = """SELECT b.id, b.source, b.offence, b.type, b.date, b.time, b.status, b.prefect_name, b.prefect_id,
+                 b.signature_present, b.go_date, b.created_at, b.reviewed_at, s.id AS student_id, s.name, s.class, s.reg
+                 FROM bookings b JOIN students s ON s.id = b.student_id WHERE 1=1"""
+        args = []
+        if u["role"] != "teacher":
+            sql += " AND b.prefect_id = ?"
+            args.append(u["id"])
+        if status in STATUSES:
+            sql += " AND b.status = ?"
+            args.append(status)
+        res = db.rows(con.execute(sql + " ORDER BY b.created_at DESC LIMIT 500", args))
+    return JSONResponse({"bookings": res})
+
+
+@require()
+async def booking_detail(request: Request):
+    u = request.state.user
+    with db.tx() as con:
+        b = db.one(con.execute("""SELECT b.*, s.name, s.class, s.reg, s.student_no, r.name AS reviewer FROM bookings b
+                                  JOIN students s ON s.id = b.student_id LEFT JOIN users r ON r.id = b.reviewed_by
+                                  WHERE b.id = ?""", (request.path_params["bid"],)))
+        if b and u["role"] == "teacher" and b["status"] == "Submitted":   # a teacher opening it starts the review
+            con.execute("UPDATE bookings SET status = 'Under review', reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
+                        (u["id"], db.now(), db.now(), b["id"]))
+            b.update(status="Under review", reviewer=u["name"], reviewed_at=db.now())
+    if not b or not _booking_visible(u, b):
+        return err("Booking not found.", 404)
+    b.pop("ocr_json", None)
+    b["has_front"], b["has_back"] = bool(b.pop("front_path")), bool(b.pop("back_path"))
+    return JSONResponse({"booking": b, "can_process": u["role"] == "teacher"})
+
+
+@require()
+async def booking_photo(request: Request):
+    u = request.state.user
+    side = request.path_params["side"]
+    with db.tx() as con:
+        b = db.one(con.execute("SELECT prefect_id, front_path, back_path FROM bookings WHERE id = ?", (request.path_params["bid"],)))
+    if not b or not _booking_visible(u, b) or side not in ("front", "back") or not b[f"{side}_path"]:
+        return err("Photo not found.", 404)
+    return FileResponse(config.UPLOAD_DIR / b[f"{side}_path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@require("teacher")
+async def booking_update(request: Request):
+    """Teacher processing: status, report-to-GO date, notes."""
+    b = await body(request)
+    bid = request.path_params["bid"]
+    status = s(b.get("status"), 20)
+    if status and status not in STATUSES:
+        return err("Unknown status.")
+    go = s(b.get("go_date"), 10)
+    if go and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", go):
+        return err("Report-to-GO date must be YYYY-MM-DD.")
+    with db.tx() as con:
+        cur = db.one(con.execute("SELECT * FROM bookings WHERE id = ?", (bid,)))
+        if not cur:
+            return err("Booking not found.", 404)
+        new = status or cur["status"]
+        if new == "Rejected" and not s(b.get("notes")):
+            return err("Say why it's rejected, so the prefect knows what to fix.")
+        con.execute("UPDATE bookings SET status=?, go_date=?, notes=?, reviewed_by=?, reviewed_at=?, updated_at=? WHERE id=?",
+                    (new, go or None, s(b.get("notes"), 2000), request.state.user["id"],
+                     db.now() if new != cur["status"] else cur["reviewed_at"], db.now(), bid))
+    return JSONResponse({"ok": True})
+
+
+@require("teacher")
+async def bookings_csv(request: Request):
+    with db.tx() as con:
+        rows = db.rows(con.execute("""SELECT b.date, s.class, s.reg, s.name, s.student_no, b.offence, b.type, b.details, b.location, b.time,
+                                      b.prefect_name, b.witness, b.signature_present, b.source, b.status, b.go_date, b.notes
+                                      FROM bookings b JOIN students s ON s.id = b.student_id ORDER BY b.date DESC"""))
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Date", "Class", "Reg No.", "Name", "Student ID", "Offence", "Type", "Details", "Location", "Time", "Prefect",
+                "Witness", "Signed", "Source", "Status", "Report to GO on", "Notes"])
+    for r in rows:
+        r["signature_present"] = {1: "Yes", 0: "No"}.get(r["signature_present"], "")
+        w.writerow(list(r.values()))
+    return Response(buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="ripb-bookings-{date.today()}.csv"'})
+
+
+# ---------------- rosters ----------------
+
+@require()
+async def rosters(request: Request):
+    u = request.state.user
+    from .ocr.match import name_sim
+    with db.tx() as con:
+        posts = db.rows(con.execute("SELECT kind, week, location, prefect_name FROM roster_posts ORDER BY kind, week, id"))
+        brk = db.rows(con.execute("SELECT day, slot, location, prefect_name FROM roster_break ORDER BY id"))
+        ic = db.rows(con.execute("SELECT week, prefect_name FROM roster_ic ORDER BY week"))
+    mine_fn = lambda n: name_sim(n, u["name"]) >= 0.88 or name_sim(u["name"], n) >= 0.88
+    mine = [{"when": f"Week {p['week']}", "duty": "RS morning duty" if p["kind"] == "rs" else "PIT morning duty", "where": p["location"]} for p in posts if mine_fn(p["prefect_name"])]
+    mine += [{"when": f"Week {i['week']}", "duty": "Morning duty IC", "where": "All posts"} for i in ic if mine_fn(i["prefect_name"])]
+    mine += [{"when": f"Every {x['day']}", "duty": f"Break duty {x['slot']}", "where": x["location"]} for x in brk if mine_fn(x["prefect_name"])]
+    return JSONResponse({"posts": posts, "break": brk, "ic": ic, "mine": mine})
+
+
+# ---------------- management ----------------
+
+@require(*MANAGERS)
+async def import_namelist(request: Request):
+    form = await request.form(max_part_size=MAX_UPLOAD)
+    f = form.get("file")
+    if not f or not hasattr(f, "read"):
+        return err("Choose the VWTS spreadsheet.")
+    try:
+        parsed = await run_in_threadpool(importers.parse_vwts, await f.read())
+    except Exception:
+        return err("Couldn't read that file. Save it as .xlsx and try again.")
+    if not parsed["students"]:
+        return err('No namelist tabs found. Expected tabs like "Year1 Namelist" with Class, Reg No., Name, Student ID.')
+    if form.get("confirm") != "1":
+        return JSONResponse({"preview": {"sheets": parsed["sheets"], "students": len(parsed["students"]), "warnings": len(parsed["warnings"])}})
+    res = await run_in_threadpool(importers.save_vwts, parsed, form.get("warnings") == "1", form.get("replace") == "1")
+    return JSONResponse({"imported": res})
+
+
+@require(*MANAGERS)
+async def import_roster(request: Request):
+    form = await request.form(max_part_size=MAX_UPLOAD)
+    f = form.get("file")
+    if not f or not hasattr(f, "read"):
+        return err("Choose the duty roster spreadsheet.")
+    try:
+        parsed = await run_in_threadpool(importers.parse_roster, await f.read())
+    except Exception:
+        return err("Couldn't read that file. Save it as .xlsx and try again.")
+    if not (parsed["posts"] or parsed["break"] or parsed["ic"]):
+        return err("No roster tabs found (RS Morning Duty, PIT Morning Duty, Break Duty, Morning Duty IC).")
+    return JSONResponse({"imported": await run_in_threadpool(importers.save_roster, parsed)})
+
+
+@require(*MANAGERS)
+async def users_list(request: Request):
+    with db.tx() as con:
+        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, active FROM users ORDER BY role, name"))})
+
+
+@require(*MANAGERS)
+async def users_create(request: Request):
+    import secrets
+    b = await body(request)
+    actor = request.state.user
+    email, name, role = s(b.get("email"), 200).lower(), s(b.get("name"), 120), s(b.get("role"), 20)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return err("Enter a valid email.")
+    if not name or role not in auth.ROLES:
+        return err("Name and role are required.")
+    if role == "teacher" and actor["role"] != "teacher":
+        return err("Only a teacher can create teacher accounts.", 403)
+    temp = secrets.token_urlsafe(9)
+    try:
+        reg = int(b["reg"]) if b.get("reg") not in (None, "") else None
+    except (TypeError, ValueError):
+        return err("Reg no. must be a number.")
+    with db.tx() as con:
+        if con.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            return err("There's already an account with that email.")
+        con.execute("INSERT INTO users(id, email, name, role, class, reg, password_hash, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (db.new_id(), email, name, role, s(b.get("class"), 4).upper() or None, reg, auth.hash_password(temp), db.now()))
+    return JSONResponse({"ok": True, "temporary_password": temp})
+
+
+@require(*MANAGERS)
+async def users_update(request: Request):
+    import secrets
+    b = await body(request)
+    actor = request.state.user
+    uid = request.path_params["uid"]
+    with db.tx() as con:
+        u = db.one(con.execute("SELECT * FROM users WHERE id = ?", (uid,)))
+        if not u:
+            return err("User not found.", 404)
+        if u["role"] == "teacher" and actor["role"] != "teacher":
+            return err("Only a teacher can change teacher accounts.", 403)
+        out = {"ok": True}
+        if "role" in b:
+            role = s(b["role"], 20)
+            if role not in auth.ROLES:
+                return err("Unknown role.")
+            if role == "teacher" and actor["role"] != "teacher":
+                return err("Only a teacher can make someone a teacher.", 403)
+            if uid == actor["id"] and role != actor["role"]:
+                n = con.execute("SELECT COUNT(*) FROM users WHERE role = ? AND active = 1", (actor["role"],)).fetchone()[0]
+                if actor["role"] == "teacher" and n <= 1:
+                    return err("You're the only teacher. Make another teacher account first, or Bookings to process will have no one.")
+            con.execute("UPDATE users SET role = ? WHERE id = ?", (role, uid))
+        if "active" in b:
+            if uid == actor["id"]:
+                return err("You can't deactivate your own account.")
+            con.execute("UPDATE users SET active = ? WHERE id = ?", (1 if b["active"] else 0, uid))
+        if b.get("reset_password"):
+            temp = secrets.token_urlsafe(9)
+            con.execute("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?", (auth.hash_password(temp), uid))
+            out["temporary_password"] = temp
+    return JSONResponse(out)
+
+
+@require(*MANAGERS)
+async def settings_get(request: Request):
+    from .ocr import dataset
+    from .ocr.textocr import engine
+    from .ocr.pipeline import char_model
+    with db.tx() as con:
+        st = db.settings(con)
+        counts = {k: con.execute(f"SELECT COUNT(*) FROM {k}").fetchone()[0] for k in ("students", "warnings", "bookings", "users")}
+    report = {}
+    rp = config.MODEL_DIR / "chars.json"
+    if rp.exists():
+        report = json.loads(rp.read_text())
+    eng = engine()
+    return JSONResponse({"settings": st, "counts": counts, "ocr": {"engine": eng.name if eng.ok else "none", "char_model": char_model.available,
+                         "char_report": report, "dataset": dataset.stats(), "smtp": bool(config.SMTP_HOST)}})
+
+
+@require(*MANAGERS)
+async def settings_put(request: Request):
+    b = await body(request)
+    with db.tx() as con:
+        if b.get("vwts_rule") in ("same", "any"):
+            con.execute("UPDATE settings SET value = ? WHERE key = 'vwts_rule'", (b["vwts_rule"],))
+        if "term_start" in b:
+            v = s(b["term_start"], 10)
+            if v and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+                return err("Term start must be a date.")
+            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('term_start', ?)", (v,))
+        for k in ("teacher_ic_name", "teacher_ic_email"):
+            if k in b:
+                con.execute("UPDATE settings SET value = ? WHERE key = ?", (s(b[k], 200), k))
+        if "phrases" in b:
+            lines = [" ".join(l.split())[:120] for l in str(b["phrases"] or "").splitlines()]
+            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('phrases', ?)",
+                        ("\n".join(l for l in lines if l)[:6000],))
+    return JSONResponse({"ok": True})
+
+
+@require(*MANAGERS)
+async def outbox(request: Request):
+    with db.tx() as con:
+        return JSONResponse({"emails": db.rows(con.execute("SELECT * FROM outbox ORDER BY created_at DESC LIMIT 200"))})
+
+
+@require(*MANAGERS)
+async def weekly_tally(request: Request):
+    since = (date.today() - timedelta(days=7)).isoformat()
+    with db.tx() as con:
+        st = db.settings(con)
+        by = db.rows(con.execute("SELECT offence, COUNT(*) n FROM warnings WHERE date >= ? AND voided = 0 GROUP BY offence ORDER BY n DESC", (since,)))
+        nb = con.execute("SELECT COUNT(*) FROM bookings WHERE date >= ?", (since,)).fetchone()[0]
+        pend = con.execute("SELECT COUNT(*) FROM bookings WHERE status IN ('Submitted','Under review')").fetchone()[0]
+        body_txt = (f"Warnings logged in the last 7 days: {sum(r['n'] for r in by)}\n" + "".join(f"  {r['offence']}: {r['n']}\n" for r in by) +
+                    f"\nBookings: {nb}\nStill to process: {pend}\n\nOpen RIPB Hub: {site_url(request)}")
+        mailer.queue(con, st["teacher_ic_email"], f"RIPB weekly tally · week ending {date.today():%d %b %Y}", body_txt, "tally")
+    return JSONResponse({"ok": True})
+
+
+@require(*MANAGERS)
+async def news_create(request: Request):
+    b = await body(request)
+    if not s(b.get("title")):
+        return err("Add a title.")
+    with db.tx() as con:
+        con.execute("INSERT INTO news(id, date, title, body) VALUES (?,?,?,?)", (db.new_id(), date.today().isoformat(), s(b.get("title"), 200), s(b.get("body"), 3000)))
+    return JSONResponse({"ok": True})
+
+
+@require(*MANAGERS)
+async def events_create(request: Request):
+    b = await body(request)
+    d, e, t = s(b.get("date"), 10), s(b.get("end_date"), 10), s(b.get("time"), 20)
+    if not s(b.get("title")) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+        return err("Add a title and a date.")
+    if e and (not re.fullmatch(r"\d{4}-\d{2}-\d{2}", e) or e < d):
+        return err("The end date must be on or after the start date.")
+    eid = db.new_id()
+    with db.tx() as con:
+        con.execute("INSERT INTO events(id, date, title, note, public, end_date, time) VALUES (?,?,?,?,?,?,?)",
+                    (eid, d, s(b.get("title"), 200), s(b.get("note"), 500), 1 if b.get("public") else 0, e if e and e != d else None, t or None))
+    return JSONResponse({"ok": True, "id": eid})
+
+
+@require(*MANAGERS)
+async def delete_item(request: Request):
+    table = {"news": "news", "events": "events"}.get(request.path_params["kind"])
+    if not table:
+        return err("Not found.", 404)
+    with db.tx() as con:
+        con.execute(f"DELETE FROM {table} WHERE id = ?", (request.path_params["id"],))
+    return JSONResponse({"ok": True})
+
+
+# ---------------- app ----------------
+
+class SameOrigin(BaseHTTPMiddleware):
+    """Reject cross-site writes (CSRF): POST/PATCH/DELETE must come from this site."""
+    async def dispatch(self, request, call_next):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
+            origin = request.headers.get("origin")
+            host = request.headers.get("host", "")
+            if origin and origin.split("://", 1)[-1] != host:
+                return err("Cross-site request blocked.", 403)
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        return resp
+
+
+async def index(request):
+    return FileResponse(FRONTEND / "index.html")
+
+
+# ---------------- teach the reader ----------------
+def _line_stats(con) -> dict:
+    c = {f"{r['status']}_{r['split']}": r["n"] for r in db.rows(con.execute(
+        "SELECT status, split, COUNT(*) AS n FROM ocr_lines GROUP BY status, split"))}
+    g = lambda st: c.get(f"{st}_train", 0) + c.get(f"{st}_test", 0)
+    metrics = None
+    mp = config.MODEL_DIR / "trocr-finetuned" / "metrics.json"
+    if mp.exists():
+        try:
+            metrics = json.loads(mp.read_text())
+        except Exception:
+            pass
+    return {"verified": g("verified"), "auto": g("auto"), "new": g("new"), "skipped": g("skip"),
+            "train_ready": c.get("verified_train", 0) + c.get("auto_train", 0), "test_ready": c.get("verified_test", 0),
+            "metrics": metrics}
+
+
+@require("exco", "teacher")
+async def lines_next(request: Request):
+    """The next line to label: test lines first (they measure accuracy, so they must be checked by a person),
+    then lines nobody has labelled, then lines the prefect's booking labelled (to check)."""
+    import base64
+    skip = [x for x in (request.query_params.get("skip") or "").split(",") if x][:200]
+    q = ("SELECT * FROM ocr_lines WHERE status IN ('new','auto')" + (f" AND id NOT IN ({','.join('?' * len(skip))})" if skip else "") +
+         " ORDER BY CASE WHEN split = 'test' THEN 0 WHEN status = 'new' THEN 1 ELSE 2 END, created_at LIMIT 1")
+    with db.tx() as con:
+        r = db.one(con.execute(q, skip))
+        stats = _line_stats(con)
+    if not r:
+        return JSONResponse({"line": None, "stats": stats})
+    from .ocr import dataset
+    p = dataset.LINES_DIR / r["file"]
+    img = "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode() if p.exists() else ""
+    return JSONResponse({"line": {"id": r["id"], "field": r["field"], "guess": r["guess"], "fixed": r.get("fixed") or "", "text": r["text"] or "",
+                                  "status": r["status"], "split": r["split"], "image": img}, "stats": stats})
+
+
+@require("exco", "teacher")
+async def lines_label(request: Request):
+    lid = request.path_params["lid"]
+    b = await body(request)
+    action = b.get("action")
+    text = " ".join(s(b.get("text"), 300).split())
+    with db.tx() as con:
+        if not db.one(con.execute("SELECT id FROM ocr_lines WHERE id = ?", (lid,))):
+            return err("That line no longer exists.", 404)
+        if action == "save":
+            if not text:
+                return err("Type what the line says, or press Can't read.")
+            con.execute("UPDATE ocr_lines SET text = ?, status = 'verified', labelled_by = ?, updated_at = ? WHERE id = ?",
+                        (text, request.state.user["id"], db.now(), lid))
+        elif action == "skip":
+            con.execute("UPDATE ocr_lines SET status = 'skip', labelled_by = ?, updated_at = ? WHERE id = ?",
+                        (request.state.user["id"], db.now(), lid))
+        else:
+            return err("Unknown action.")
+        stats = _line_stats(con)
+    return JSONResponse({"ok": True, "stats": stats})
+
+
+class FreshStatic(StaticFiles):
+    """The site's own scripts and styles: browsers must check for a newer copy on every load (a cheap
+    'not modified' answer when nothing changed), so an update shows up without a hard refresh."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+routes = [
+    Route("/api/public", public_home),
+    Route("/api/login", login, methods=["POST"]),
+    Route("/api/logout", logout, methods=["POST"]),
+    Route("/api/me", me),
+    Route("/api/password", change_password, methods=["POST"]),
+    Route("/api/dashboard", dashboard),
+    Route("/api/calendar", calendar),
+    Route("/api/students", students_search),
+    Route("/api/students/{sid}", student_detail),
+    Route("/api/classes", classes_tree),
+    Route("/api/warnings", warnings_list),
+    Route("/api/warnings", warnings_create, methods=["POST"]),
+    Route("/api/warnings/preview", warnings_preview),
+    Route("/api/warnings/{wid}/void", warnings_void, methods=["POST"]),
+    Route("/api/slips/read", slip_read, methods=["POST"]),
+    Route("/api/bookings", bookings_list),
+    Route("/api/bookings", bookings_create, methods=["POST"]),
+    Route("/api/bookings.csv", bookings_csv),
+    Route("/api/bookings/{bid}", booking_detail),
+    Route("/api/bookings/{bid}", booking_update, methods=["PATCH"]),
+    Route("/api/bookings/{bid}/photo/{side}", booking_photo),
+    Route("/api/rosters", rosters),
+    Route("/api/admin/namelist", import_namelist, methods=["POST"]),
+    Route("/api/admin/roster", import_roster, methods=["POST"]),
+    Route("/api/admin/users", users_list),
+    Route("/api/admin/users", users_create, methods=["POST"]),
+    Route("/api/admin/users/{uid}", users_update, methods=["PATCH"]),
+    Route("/api/admin/settings", settings_get),
+    Route("/api/admin/settings", settings_put, methods=["PUT"]),
+    Route("/api/admin/outbox", outbox),
+    Route("/api/admin/tally", weekly_tally, methods=["POST"]),
+    Route("/api/admin/news", news_create, methods=["POST"]),
+    Route("/api/admin/events", events_create, methods=["POST"]),
+    Route("/api/admin/{kind}/{id}", delete_item, methods=["DELETE"]),
+    Route("/api/lines/next", lines_next),
+    Route("/api/lines/{lid}", lines_label, methods=["POST"]),
+    Route("/", index),
+    Mount("/static", FreshStatic(directory=FRONTEND), name="static"),
+]
+
+db.init()
+app = Starlette(routes=routes, middleware=[
+    Middleware(SameOrigin),
+    Middleware(SessionMiddleware, secret_key=config.SECRET_KEY, session_cookie="ripb_session",
+               max_age=14 * 24 * 3600, same_site="lax", https_only=config.HTTPS),
+])
