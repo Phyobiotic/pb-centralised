@@ -364,6 +364,7 @@ function showReading(st) {
   </section>`;
 }
 function showForm(st, attach) {
+  if (!$("#bf")) return;   // the prefect left this page while the slip was still being read: nothing to fill in
   const f = st.reading?.fields || {};
   const v = k => esc(f[k]?.text || "");
   const wm = st.reading?.matches?.witness, pm = st.reading?.matches?.prefect;
