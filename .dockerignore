@@ -1,0 +1,10 @@
+data
+.env
+.git
+.venv
+__pycache__
+*.pyc
+tests
+new-passwords.csv
+*.log
+deploy_tmp

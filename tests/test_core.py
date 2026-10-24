@@ -170,3 +170,59 @@ def test_line_labels_follow_the_confirmed_text():
     assert match_lines(read, typed) == ["was told that sweet drinks", "but drank a sprite bottle.", "about punching a prefect"]
     assert match_lines(["zzzz qqqq"], ["was told"]) == [None]          # not sure: left for a person to label
     assert split_for("abc") == split_for("abc")                         # a test line stays a test line
+
+
+def test_env_lines_allow_trailing_comments():
+    from backend.config import _parse_env_line as p
+    assert p("PB_GEMINI_PAID=test     # free key, made-up names") == ("PB_GEMINI_PAID", "test")
+    assert p("GEMINI_API_KEY=   # none yet") == ("GEMINI_API_KEY", "")
+    assert p("GEMINI_API_KEY=aaa,bbb") == ("GEMINI_API_KEY", "aaa,bbb")
+    assert p('SMTP_PASSWORD="pa #ss word" # note') == ("SMTP_PASSWORD", "pa #ss word")
+    assert p("SMTP_PASSWORD=ab#cd") == ("SMTP_PASSWORD", "ab#cd")             # a # without a space before it is part of the value
+    assert p("# a comment") is None and p("no equals sign") is None
+
+
+def test_cloud_reader_is_gated_and_cleans_answers():
+    import json
+    from backend import config
+    from backend.ocr import cloudread
+    img = np.full((40, 200), 255, np.uint8)
+    old = (config.CLOUD_READER, config.GEMINI_API_KEY, config.GEMINI_PAID, cloudread._post)
+    config.GEMINI_TEST = False
+    try:
+        sent = []
+        cloudread._post = lambda *a, **k: sent.append(1) or {}
+        config.CLOUD_READER, config.GEMINI_API_KEY, config.GEMINI_PAID = "gemini", "k", False
+        assert not cloudread.enabled() and cloudread.read_crops({"name": img}) is None and not sent   # free key: nothing is sent
+        config.GEMINI_PAID, config.GEMINI_TEST = False, True       # test mode: a free key with made-up names
+        assert cloudread.enabled() and cloudread.status()["test"] and "TEST MODE" in cloudread.status()["label"]
+        config.GEMINI_PAID, config.GEMINI_TEST = True, False
+
+        def fake(url, headers, body):
+            assert "k" not in url and headers["x-goog-api-key"] == "k"                                  # the key never goes in the URL
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps({"name": "  Tan   Jia Hui "})}]}}]}
+        cloudread._post = fake
+        assert cloudread.read_crops({"name": img}) == {"name": "Tan Jia Hui"}
+        cloudread._post = lambda *a, **k: (_ for _ in ()).throw(OSError("down"))
+        assert cloudread.read_crops({"name": img}) is None                                              # failure: local reader is used
+        import urllib.error
+        config.GEMINI_API_KEY, used = "a, b", []                                                        # two keys take turns
+        def two(url, headers, body):
+            used.append(headers["x-goog-api-key"])
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps({"name": "x"})}]}}]}
+        cloudread._post = two
+        for _ in range(4):
+            cloudread.read_crops({"name": img})
+        assert used[0] != used[1] and used[0] == used[2] and set(used) == {"a", "b"}
+        def limited(url, headers, body):                                                                # first key rate-limited: use the other
+            used.append(headers["x-goog-api-key"])
+            if len([u for u in used if u]) % 2 == 1:
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps({"name": "ok"})}]}}]}
+        used.clear(); cloudread._post = limited
+        assert cloudread.read_crops({"name": img}) == {"name": "ok"} and len(used) == 2
+    finally:
+        config.CLOUD_READER, config.GEMINI_API_KEY, config.GEMINI_PAID, cloudread._post = old
+        config.GEMINI_TEST = False
+    assert cloudread.clean_class("2d", ["2D"]) == "2D" and cloudread.clean_class("9Z", None) == "" and cloudread.clean_class("2Q", None) == ""
+    assert cloudread.clean_reg("No. 20") == "20" and cloudread.clean_reg("abc") == "" and cloudread.clean_reg("20000") == ""

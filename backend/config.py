@@ -6,20 +6,37 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _parse_env_line(line: str):
+    """KEY=value -> (key, value), or None. A comment may follow a value after a space and a # (KEY=1  # note)."""
+    line = line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        return None
+    k, v = line.split("=", 1)
+    v = v.strip()
+    if v[:1] in ("'", '"') and v.count(v[0]) >= 2:
+        v = v[1:v.index(v[0], 1)]                 # quoted: everything inside the quotes, # included
+    else:
+        if v.startswith("#"):
+            v = ""
+        v = v.split(" #", 1)[0].split("\t#", 1)[0].strip()
+    return k.strip(), v
+
+
 def _load_dotenv():
     env = ROOT / ".env"
     if env.exists():
         for line in env.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+            kv = _parse_env_line(line)
+            if kv:
+                os.environ.setdefault(*kv)
 
 
 _load_dotenv()
 
 DATA_DIR = Path(os.environ.get("PB_DATA_DIR", ROOT / "data"))
 DB_PATH = DATA_DIR / "pb.db"
+# Postgres (Supabase) instead of the SQLite file. A secret: it holds the database password. See DEPLOY.md.
+DATABASE_URL = os.environ.get("PB_DATABASE_URL", "").strip()
 UPLOAD_DIR = DATA_DIR / "uploads"
 DATASET_DIR = DATA_DIR / "ocr_dataset"
 MODEL_DIR = DATA_DIR / "models"
@@ -38,6 +55,8 @@ def _secret():
 
 SECRET_KEY = _secret()
 HTTPS = os.environ.get("PB_HTTPS", "0") == "1"   # set to 1 behind HTTPS so cookies are Secure
+# Other host names that may send requests to this server, e.g. a Vercel address that forwards to it (comma-separated).
+ALLOWED_ORIGINS = {h.strip().lower() for h in os.environ.get("PB_ALLOWED_ORIGINS", "").split(",") if h.strip()}
 
 # Email. Leave SMTP_HOST empty and emails are only kept in the site's Emails page.
 SMTP_HOST = os.environ.get("SMTP_HOST", "")
@@ -53,4 +72,19 @@ TROCR_MODEL = os.environ.get("PB_TROCR_MODEL", "microsoft/trocr-base-handwritten
 LM_MODEL = os.environ.get("PB_LM_MODEL", "distilgpt2")
 LM_WEIGHT = float(os.environ.get("PB_LM_WEIGHT", "1.0") or 1.0)
 LM_FUSION = float(os.environ.get("PB_LM_FUSION", "0") or 0)   # context while reading each line (0 = off; try pb evaltext)
+# Cloud reader (off by default). When on, ONLY the cropped name, reg no. and class of the offender and witness are
+# sent to Google's Gemini; never the whole photo, the signature, the details, or the name list. PDPA: Google's free
+# tier uses what it receives to improve its products and may have people read it, so student data may only go to a
+# PAID key. Gemini won't be used until PB_GEMINI_PAID=1 says the key belongs to a billing-enabled project.
+CLOUD_READER = os.environ.get("PB_CLOUD_READER", "off").strip().lower()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_PAID = os.environ.get("PB_GEMINI_PAID", "0") == "1"
+GEMINI_TEST = os.environ.get("PB_GEMINI_PAID", "0").strip().lower() == "test"   # free key, made-up names only
+# Keeping data on a host whose disk is wiped on restart (a free one): mirror it to a private Supabase Storage bucket.
+# Use the project's service_role key; it must only ever live in the host's secret settings, never in git or a browser.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+SUPABASE_BUCKET = os.environ.get("PB_BUCKET", "hub-data").strip()
+SYNC_SECONDS = int(os.environ.get("PB_SYNC_SECONDS", "15") or 15)
 TESSERACT_CMD = os.environ.get("TESSERACT_CMD", "")  # e.g. C:\Program Files\Tesseract-OCR\tesseract.exe

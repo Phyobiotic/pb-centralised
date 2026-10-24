@@ -254,6 +254,7 @@ h3.sub { font-size: 13px; font-weight: 500; color: var(--muted); margin: 10px 0 
 .key { display: inline-flex; align-items: center; gap: 6px; }
 .key::before { content: ""; width: 10px; height: 10px; border-radius: 3px; }
 .key.ev::before { background: var(--green); }
+.key.priv::before { background: color-mix(in srgb, var(--green) 78%, var(--fg)); }
 .key.duty::before { background: var(--gold-tint); border: 1px solid var(--gold); }
 .cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-top: 1px solid var(--rule); border-left: 1px solid var(--rule); }
 .cal .wd { padding: 6px 8px; font-size: 12px; color: var(--muted); border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
@@ -361,3 +362,9 @@ table.grid { border-collapse: separate; border-spacing: 0; width: 100%; font-siz
 /* Tables of records get the whole width of the screen, like a spreadsheet */
 body:has(.records, .slips) .wrap { max-width: 1440px; }
 .dash-head + .actions { margin-top: -12px; }   /* the buttons belong with the greeting, not a separate block */
+
+/* who can see a calendar event */
+[hidden] { display: none !important; }
+fieldset.scope { border: 0; padding: 0; margin: 0; display: grid; gap: 6px; }
+fieldset.scope legend { padding: 0; margin-bottom: 4px; font-size: 13px; color: var(--muted); }
+.check.sub { margin-left: 26px; font-size: 13px; color: var(--muted); }

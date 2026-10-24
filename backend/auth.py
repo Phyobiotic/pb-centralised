@@ -23,6 +23,7 @@ from . import db
 ROLES = ("prefect", "standards", "exco", "teacher")
 MANAGERS = ("exco", "teacher")
 VWTS_ALL = ("standards", "exco", "teacher")   # can see every prefect's warnings
+DEPTS = ("EXCO", "Student Standards", "Raffles Rapport", "Community Development", "CCAs and Houses", "Communications", "Social and Relations")
 
 
 def hash_password(pw: str) -> str:
@@ -65,7 +66,7 @@ def current_user(request: Request) -> dict | None:
     if not uid:
         return None
     with db.tx() as con:
-        u = db.one(con.execute("SELECT id, email, name, role, class, reg, must_change_password, active FROM users WHERE id = ?", (uid,)))
+        u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active FROM users WHERE id = ?", (uid,)))
     if not u or not u["active"]:
         request.session.clear()
         return None

@@ -4,9 +4,11 @@
   python -m backend.cli create-user prefect@students.ri.edu.sg "Jordan Ng Kai Wen" exco --class 4A --reg 12
   python -m backend.cli import-namelist "Verbal Warning Tracking System.xlsx" [--warnings]
   python -m backend.cli import-roster "RIPB Duty Roster 2026 Term 3.xlsx"
-  python -m backend.cli import-users users.csv          # columns: email,name,role,class,reg
+  python -m backend.cli import-users users.csv          # columns: email,name,role,class,reg[,dept,position]
   python -m backend.cli reset-password someone@ri.edu.sg
-  python -m backend.cli set-role someone@ri.edu.sg exco [--name "Full Name"] [--class 3C] [--reg 23]
+  python -m backend.cli push-models                     # send the trained character model to the hosted site (needs SUPABASE_* in .env)
+  python -m backend.cli backup [folder]                 # a safe copy of the database (default data/backups)
+  python -m backend.cli set-role someone@ri.edu.sg exco [--name "Full Name"] [--class 3C] [--reg 23] [--dept EXCO] [--position "Spirits Head"]
 """
 import argparse
 import csv
@@ -17,16 +19,20 @@ import sys
 from . import auth, db, importers
 
 
-def create_user(email, name, role, cls=None, reg=None, password=None, quiet=False):
+def create_user(email, name, role, cls=None, reg=None, password=None, quiet=False, dept=None, position=None):
     if role not in auth.ROLES:
         raise SystemExit(f"role must be one of {auth.ROLES}")
     pw = password or secrets.token_urlsafe(9)
     with db.tx() as con:
         if con.execute("SELECT 1 FROM users WHERE email = ?", (email.lower(),)).fetchone():
-            print(f"skip: {email} already exists")
+            if dept or position:      # already has an account: just fill in the department and position
+                con.execute("UPDATE users SET dept = COALESCE(NULLIF(?, ''), dept), position = COALESCE(NULLIF(?, ''), position) WHERE email = ?",
+                            ((dept or "").strip(), (position or "").strip(), email.lower()))
+            print(f"skip: {email} already exists" + (" (department updated)" if dept or position else ""))
             return None
-        con.execute("INSERT INTO users(id, email, name, role, class, reg, password_hash, must_change_password, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (db.new_id(), email.lower(), name, role, (cls or "").upper() or None, reg, auth.hash_password(pw), 0 if password else 1, db.now()))
+        con.execute("INSERT INTO users(id, email, name, role, class, reg, dept, position, password_hash, must_change_password, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (db.new_id(), email.lower(), name, role, (cls or "").upper() or None, reg, (dept or "").strip() or None, (position or "").strip() or None,
+                     auth.hash_password(pw), 0 if password else 1, db.now()))
     if not quiet:
         print(f"created {role} {email}" + ("" if password else f"  temporary password: {pw}"))
     return pw
@@ -42,8 +48,10 @@ def main(argv=None):
     p = sub.add_parser("import-roster"); p.add_argument("xlsx")
     p = sub.add_parser("import-users"); p.add_argument("csv")
     p = sub.add_parser("reset-password"); p.add_argument("email")
+    p = sub.add_parser("backup"); p.add_argument("folder", nargs="?")
+    sub.add_parser("push-models")
     p = sub.add_parser("set-role"); p.add_argument("email"); p.add_argument("role", choices=auth.ROLES)
-    p.add_argument("--name"); p.add_argument("--class", dest="cls"); p.add_argument("--reg", type=int)
+    p.add_argument("--name"); p.add_argument("--class", dest="cls"); p.add_argument("--reg", type=int); p.add_argument("--dept"); p.add_argument("--position")
     a = ap.parse_args(argv)
 
     if a.cmd == "create-user":
@@ -64,12 +72,51 @@ def main(argv=None):
             out = []
             for r in csv.DictReader(f):
                 pw = create_user(r["email"].strip(), r["name"].strip(), r["role"].strip().lower(), r.get("class"),
-                                 int(r["reg"]) if (r.get("reg") or "").strip() else None, quiet=True)
+                                 int(r["reg"]) if (r.get("reg") or "").strip() else None, quiet=True,
+                                 dept=r.get("dept"), position=r.get("position"))
                 if pw:
                     out.append((r["email"].strip(), pw))
         with open("new-passwords.csv", "w", newline="") as f:
             csv.writer(f).writerows([("email", "temporary_password"), *out])
         print(f"created {len(out)} users; temporary passwords written to new-passwords.csv (hand them out, then delete the file)")
+    elif a.cmd == "push-models":
+        from . import persist
+        persist.push_models()
+    elif a.cmd == "backup" and db.IS_PG:
+        import csv
+        import shutil
+        from datetime import datetime
+        from pathlib import Path
+        from . import config
+        base = Path(a.folder) if a.folder else config.DATA_DIR / "backups"
+        out = base / f"pb-{datetime.now():%Y%m%d-%H%M}"
+        out.mkdir(parents=True, exist_ok=True)
+        with db.tx() as con:
+            names = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'hub' ORDER BY 1")]
+            for t in names:
+                cur = con.execute(f"SELECT * FROM {t}")
+                rows = cur.fetchall()
+                with open(out / f"{t}.csv", "w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(rows[0].keys() if rows else [d[0] for d in (cur.description or [])])
+                    w.writerows([tuple(r) for r in rows])
+        for old in sorted(p for p in base.glob("pb-*") if p.is_dir())[:-14]:
+            shutil.rmtree(old, ignore_errors=True)
+        print(f"saved {len(names)} tables as CSV files in", out)
+    elif a.cmd == "backup":
+        import sqlite3
+        from datetime import datetime
+        from pathlib import Path
+        from . import config
+        out = Path(a.folder) if a.folder else config.DATA_DIR / "backups"
+        out.mkdir(parents=True, exist_ok=True)
+        dest = out / f"pb-{datetime.now():%Y%m%d-%H%M}.db"
+        src, dst = sqlite3.connect(config.DB_PATH), sqlite3.connect(dest)
+        with dst:
+            src.backup(dst)          # consistent even while the site is running
+        for old in sorted(out.glob("pb-*.db"))[:-14]:    # keep the newest 14
+            old.unlink()
+        print("saved", dest)
     elif a.cmd == "reset-password":
         pw = secrets.token_urlsafe(9)
         with db.tx() as con:
@@ -82,6 +129,10 @@ def main(argv=None):
                 con.execute("UPDATE users SET name = ? WHERE email = ?", (a.name.strip(), a.email.lower()))
             if n and a.cls:
                 con.execute("UPDATE users SET class = ? WHERE email = ?", (a.cls.strip().upper(), a.email.lower()))
+            if n and a.dept:
+                con.execute("UPDATE users SET dept = ? WHERE email = ?", (a.dept.strip(), a.email.lower()))
+            if n and a.position:
+                con.execute("UPDATE users SET position = ? WHERE email = ?", (a.position.strip(), a.email.lower()))
             if n and a.reg is not None:
                 con.execute("UPDATE users SET reg = ? WHERE email = ?", (a.reg, a.email.lower()))
             u = db.one(con.execute("SELECT name, role, class, reg FROM users WHERE email = ?", (a.email.lower(),)))

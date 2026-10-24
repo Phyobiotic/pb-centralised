@@ -1,12 +1,22 @@
-"""SQLite database: schema and small helpers. One file at data/pb.db."""
+"""The database: schema and small helpers.
+
+On a laptop it is SQLite, one file at data/pb.db. When PB_DATABASE_URL is set it is Postgres instead (Supabase), in
+its own schema "hub" so the tables sit apart from Gryphon's Lair's and are not reachable through Supabase's public
+API. The rest of the code writes SQL once, with ? placeholders; this module adapts it for Postgres.
+"""
 from __future__ import annotations
 
+import re
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
 
-from .config import DB_PATH
+from .config import DATABASE_URL, DB_PATH
+
+IS_PG = bool(DATABASE_URL)
+PG_SCHEMA = "hub"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -15,6 +25,7 @@ CREATE TABLE IF NOT EXISTS users (
   name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('prefect','standards','exco','teacher')),
   class TEXT, reg INTEGER,
+  dept TEXT, position TEXT,
   password_hash TEXT NOT NULL,
   must_change_password INTEGER NOT NULL DEFAULT 1,
   active INTEGER NOT NULL DEFAULT 1,
@@ -27,19 +38,6 @@ CREATE TABLE IF NOT EXISTS students (
   active INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS students_class ON students(class, reg);
-CREATE TABLE IF NOT EXISTS warnings (
-  id TEXT PRIMARY KEY,
-  student_id TEXT NOT NULL REFERENCES students(id),
-  offence TEXT NOT NULL,
-  date TEXT NOT NULL,
-  prefect_id TEXT REFERENCES users(id),
-  prefect_name TEXT NOT NULL,
-  location TEXT, note TEXT,
-  booking_id TEXT REFERENCES bookings(id),   -- set once this warning has been counted in a booking
-  voided INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS warnings_student ON warnings(student_id);
 CREATE TABLE IF NOT EXISTS bookings (
   id TEXT PRIMARY KEY,
   source TEXT NOT NULL CHECK (source IN ('slip','vwts')),
@@ -56,6 +54,19 @@ CREATE TABLE IF NOT EXISTS bookings (
 );
 CREATE INDEX IF NOT EXISTS bookings_student ON bookings(student_id);
 CREATE INDEX IF NOT EXISTS bookings_status ON bookings(status);
+CREATE TABLE IF NOT EXISTS warnings (
+  id TEXT PRIMARY KEY,
+  student_id TEXT NOT NULL REFERENCES students(id),
+  offence TEXT NOT NULL,
+  date TEXT NOT NULL,
+  prefect_id TEXT REFERENCES users(id),
+  prefect_name TEXT NOT NULL,
+  location TEXT, note TEXT,
+  booking_id TEXT REFERENCES bookings(id),   -- set once this warning has been counted in a booking
+  voided INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS warnings_student ON warnings(student_id);
 CREATE TABLE IF NOT EXISTS ocr_lines (            -- line images from slips, for training the handwriting reader
   id TEXT PRIMARY KEY, read_id TEXT, booking_id TEXT,
   field TEXT NOT NULL, idx INTEGER NOT NULL, file TEXT NOT NULL,
@@ -81,7 +92,8 @@ CREATE TABLE IF NOT EXISTS roster_break (
 CREATE TABLE IF NOT EXISTS roster_ic (week INTEGER PRIMARY KEY, prefect_name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
   id TEXT PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, note TEXT, public INTEGER NOT NULL DEFAULT 1,
-  end_date TEXT, time TEXT
+  end_date TEXT, time TEXT,
+  owner_id TEXT, dept TEXT, scope TEXT NOT NULL DEFAULT 'board'
 );
 CREATE TABLE IF NOT EXISTS news (
   id TEXT PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, body TEXT
@@ -113,7 +125,167 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def connect() -> sqlite3.Connection:
+# ---------------------------------------------------------------- Postgres adapter
+def _row_class(cols):
+    idx = {}
+    for i, c in enumerate(cols):
+        idx.setdefault(c, i)
+
+    class Row(tuple):                      # like sqlite3.Row: r["name"], r[0] and dict(r) all work
+        __slots__ = ()
+
+        def __getitem__(self, k):
+            return tuple.__getitem__(self, idx[k] if isinstance(k, str) else k)
+
+        def keys(self):
+            return list(cols)
+    return Row
+
+
+class _Cursor:
+    def __init__(self, cols, rows, rowcount):
+        R = _row_class(cols)
+        self._rows = [R(r) for r in rows]
+        self.rowcount = rowcount
+        self._i = 0
+
+    def fetchone(self):
+        if self._i < len(self._rows):
+            self._i += 1
+            return self._rows[self._i - 1]
+        return None
+
+    def fetchall(self):
+        out, self._i = self._rows[self._i:], len(self._rows)
+        return out
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+def to_pg(sql: str, has_params: bool) -> str:
+    """SQLite-style SQL to Postgres: ? becomes %s (and a literal % is doubled); INSERT OR IGNORE becomes ON CONFLICT DO NOTHING."""
+    if re.search(r"\bINSERT\s+OR\s+REPLACE\b", sql, re.I):
+        raise ValueError("write the upsert as INSERT ... ON CONFLICT (...) DO UPDATE, which both databases understand")
+    if re.match(r"\s*INSERT\s+OR\s+IGNORE\b", sql, re.I):
+        sql = re.sub(r"INSERT\s+OR\s+IGNORE", "INSERT", sql, count=1, flags=re.I).rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    return sql.replace("%", "%%").replace("?", "%s") if has_params else sql
+
+
+def _plain(v):
+    """Python values Postgres drivers don't take as they are: booleans (our flags are 0/1 integers) and numpy numbers."""
+    if isinstance(v, bool):
+        return int(v)
+    if type(v).__module__ == "numpy" and hasattr(v, "item"):
+        return v.item()
+    return v
+
+
+class _PsycopgDriver:
+    """One connection per thread, kept between requests. Set up with SET LOCAL search_path in every transaction, which
+    works through Supabase's session and transaction poolers alike."""
+    def __init__(self):
+        self.conn, self.n = None, 0           # n = statements run in the current transaction
+
+    def _connect(self):
+        import psycopg
+        self.conn = psycopg.connect(DATABASE_URL, autocommit=False, prepare_threshold=None, connect_timeout=15)
+        self.n = 0
+
+    def _run(self, fn):
+        import psycopg
+        for attempt in (0, 1):
+            try:
+                if self.conn is None or self.conn.closed:
+                    self._connect()
+                cur = self.conn.cursor()
+                if self.n == 0:
+                    cur.execute(f"SET LOCAL search_path TO {PG_SCHEMA}")
+                out = fn(cur)
+                self.n += 1
+                return out
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                fresh = self.n == 0
+                self.close()
+                if attempt or not fresh:      # a pooler may have dropped an idle connection: retry once, only at the start of a transaction
+                    raise
+
+    def run(self, sql, params):
+        def go(cur):
+            cur.execute(sql, params or None)
+            cols = [d.name for d in cur.description] if cur.description else []
+            return cols, (cur.fetchall() if cur.description else []), cur.rowcount
+        return self._run(go)
+
+    def runmany(self, sql, seq):
+        def go(cur):
+            cur.executemany(sql, seq)
+            return [], [], cur.rowcount
+        return self._run(go)
+
+    def commit(self):
+        if self.conn is not None and not self.conn.closed:
+            self.conn.commit()
+        self.n = 0
+
+    def rollback(self):
+        if self.conn is not None and not self.conn.closed:
+            self.conn.rollback()
+        self.n = 0
+
+    def close(self):
+        try:
+            if self.conn is not None:
+                self.conn.close()
+        except Exception:
+            pass
+        self.conn, self.n = None, 0
+
+
+class PgConn:
+    """The part of the sqlite3 connection API this app uses, over any driver with run / runmany / commit / rollback."""
+    def __init__(self, driver):
+        self.d = driver
+
+    def execute(self, sql, params=()):
+        params = [_plain(p) for p in (params or ())]
+        return _Cursor(*self.d.run(to_pg(sql, bool(params)), params))
+
+    def executemany(self, sql, seq):
+        seq = [tuple(_plain(p) for p in row) for row in seq]
+        if not seq:
+            return _Cursor([], [], 0)
+        return _Cursor(*self.d.runmany(to_pg(sql, True), seq))
+
+    def executescript(self, script):
+        for stmt in [x.strip() for x in script.split(";") if x.strip()]:
+            self.d.run(stmt, None)
+
+    def commit(self):
+        self.d.commit()
+
+    def rollback(self):
+        self.d.rollback()
+
+    def close(self):       # the connection itself stays open for the next request
+        pass
+
+
+_local = threading.local()
+_driver_factory = _PsycopgDriver            # tests swap this
+
+
+def _pg() -> PgConn:
+    d = getattr(_local, "driver", None)
+    if d is None:
+        d = _local.driver = _driver_factory()
+    return PgConn(d)
+
+
+# ---------------------------------------------------------------- connections
+def connect():
+    if IS_PG:
+        return _pg()
     con = sqlite3.connect(DB_PATH, timeout=10)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
@@ -166,19 +338,36 @@ def _allow_new_roles():
         con.execute("PRAGMA foreign_keys = OFF")
         con.execute("PRAGMA legacy_alter_table = ON")
         con.executescript("BEGIN;" + new.replace("IF NOT EXISTS users", "users_new") +
-                          "INSERT INTO users_new SELECT id, email, name, role, class, reg, password_hash, must_change_password, active, created_at FROM users;"
+                          "INSERT INTO users_new(id, email, name, role, class, reg, password_hash, must_change_password, active, created_at) SELECT id, email, name, role, class, reg, password_hash, must_change_password, active, created_at FROM users;"
                           "DROP TABLE users; ALTER TABLE users_new RENAME TO users; COMMIT;")
     finally:
         con.close()
 
 
+def pg_schema() -> str:
+    """The same tables, written for Postgres."""
+    t = SCHEMA.replace(" COLLATE NOCASE", "").replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY")
+    t = re.sub(r"\bREAL\b", "DOUBLE PRECISION", t)
+    t = re.sub(r"--[^\n]*", "", t)          # comments hold semicolons now and then; the statements are split on them
+    return t + "\nCREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users (lower(email));"
+
+
 def init():
+    if IS_PG:
+        with tx() as con:
+            con.d.run(f"CREATE SCHEMA IF NOT EXISTS {PG_SCHEMA}", None)
+            con.executescript(pg_schema())
+            for k, v in DEFAULT_SETTINGS.items():
+                con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT DO NOTHING", (k, v))
+        return
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     _allow_new_roles()
     _new_booking_statuses()
     with tx() as con:
         con.executescript(SCHEMA)
-        for table, col in (("ocr_lines", "fixed TEXT"), ("events", "end_date TEXT"), ("events", "time TEXT"), ("bookings", "reviewed_at TEXT")):
+        for table, col in (("ocr_lines", "fixed TEXT"), ("events", "end_date TEXT"), ("events", "time TEXT"), ("bookings", "reviewed_at TEXT"),
+                           ("users", "dept TEXT"), ("users", "position TEXT"), ("events", "owner_id TEXT"), ("events", "dept TEXT"),
+                           ("events", "scope TEXT NOT NULL DEFAULT 'board'")):
             try:   # databases made before these columns existed
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
             except Exception:

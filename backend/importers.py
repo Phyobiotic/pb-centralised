@@ -72,23 +72,24 @@ def save_vwts(parsed, include_warnings: bool, replace: bool):
     with db.tx() as con:
         if replace:
             con.execute("UPDATE students SET active = 0")
-        for s in parsed["students"]:
-            con.execute("""INSERT INTO students(id, class, reg, name, student_no, active) VALUES (?,?,?,?,?,1)
+        # in bulk: over the network to a hosted database, one round trip per row would take minutes
+        con.executemany("""INSERT INTO students(id, class, reg, name, student_no, active) VALUES (?,?,?,?,?,1)
                            ON CONFLICT(id) DO UPDATE SET class=excluded.class, reg=excluded.reg, name=excluded.name,
                            student_no=excluded.student_no, active=1""",
-                        (s["id"], s["class"], s["reg"], s["name"], s["student_no"]))
+                        [(s["id"], s["class"], s["reg"], s["name"], s["student_no"]) for s in parsed["students"]])
         n_w = 0
         if include_warnings:
+            have = {tuple(r) for r in con.execute("SELECT student_id, date, offence, prefect_name FROM warnings")}
+            new = []
             for w in parsed["warnings"]:
-                dup = con.execute("SELECT 1 FROM warnings WHERE student_id=? AND date=? AND offence=? AND prefect_name=?",
-                                  (w["student_id"], w["date"], w["offence"], w["prefect_name"])).fetchone()
-                if dup:
+                key = (w["student_id"], w["date"], w["offence"], w["prefect_name"])
+                if key in have:
                     continue
-                con.execute("""INSERT INTO warnings(id, student_id, offence, date, prefect_name, note, created_at)
-                               VALUES (?,?,?,?,?,?,?)""",
-                            (db.new_id(), w["student_id"], w["offence"], w["date"] or "", w["prefect_name"],
-                             "Imported from spreadsheet" + ("" if w["date"] else "; date unclear"), db.now()))
-                n_w += 1
+                have.add(key)
+                new.append((db.new_id(), w["student_id"], w["offence"], w["date"] or "", w["prefect_name"],
+                            "Imported from spreadsheet" + ("" if w["date"] else "; date unclear"), db.now()))
+            con.executemany("INSERT INTO warnings(id, student_id, offence, date, prefect_name, note, created_at) VALUES (?,?,?,?,?,?,?)", new)
+            n_w = len(new)
     return {"students": len(parsed["students"]), "warnings": n_w}
 
 
@@ -153,7 +154,9 @@ def save_roster(parsed):
         con.execute("DELETE FROM roster_posts")
         con.execute("DELETE FROM roster_break")
         con.execute("DELETE FROM roster_ic")
-        con.executemany("INSERT INTO roster_posts(kind, week, location, prefect_name) VALUES (:kind,:week,:location,:prefect_name)", parsed["posts"])
-        con.executemany("INSERT INTO roster_break(day, slot, location, prefect_name) VALUES (:day,:slot,:location,:prefect_name)", parsed["break"])
+        con.executemany("INSERT INTO roster_posts(kind, week, location, prefect_name) VALUES (?,?,?,?)",
+                        [(p["kind"], p["week"], p["location"], p["prefect_name"]) for p in parsed["posts"]])
+        con.executemany("INSERT INTO roster_break(day, slot, location, prefect_name) VALUES (?,?,?,?)",
+                        [(p["day"], p["slot"], p["location"], p["prefect_name"]) for p in parsed["break"]])
         con.executemany("INSERT INTO roster_ic(week, prefect_name) VALUES (?,?)", list(parsed["ic"].items()))
     return {"posts": len(parsed["posts"]), "break": len(parsed["break"]), "ic": len(parsed["ic"])}

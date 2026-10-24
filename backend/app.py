@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import logging
+import os
 import re
 from datetime import date, timedelta
 from pathlib import Path
@@ -69,7 +70,7 @@ async def public_home(request: Request):
     signed_in = auth.current_user(request) is not None
     with db.tx() as con:
         news = db.rows(con.execute("SELECT * FROM news ORDER BY date DESC LIMIT 5"))
-        q = "SELECT * FROM events WHERE date >= ?" + ("" if signed_in else " AND public = 1") + " ORDER BY date LIMIT 50"
+        q = "SELECT * FROM events WHERE date >= ? AND scope = 'board'" + ("" if signed_in else " AND public = 1") + " ORDER BY date LIMIT 50"
         events = db.rows(con.execute(q, (today,)))
     return JSONResponse({"news": news, "events": events})
 
@@ -178,10 +179,16 @@ def my_duties(con, u: dict, start: date, end: date) -> dict:
     return {"duties": out, "needs_term_start": not known and bool(posts or ics), "on_roster": bool(posts or ics or brk)}
 
 
-def _events_between(con, start: str, end: str, signed_in: bool) -> list[dict]:
-    q = ("SELECT * FROM events WHERE date <= ? AND COALESCE(NULLIF(end_date, ''), date) >= ?" +
-         ("" if signed_in else " AND public = 1") + " ORDER BY date, COALESCE(time, '')")
-    return db.rows(con.execute(q, (end, start)))
+def _events_between(con, start: str, end: str, u: dict | None) -> list[dict]:
+    """Events in a date range that this person may see: board events, their department's, and their own."""
+    q = "SELECT * FROM events WHERE date <= ? AND COALESCE(NULLIF(end_date, ''), date) >= ?"
+    args = [end, start]
+    if u is None:
+        q += " AND scope = 'board' AND public = 1"
+    else:
+        q += " AND (scope = 'board' OR (scope = 'me' AND owner_id = ?)" + (" OR (scope = 'dept' AND dept = ?)" if u.get("dept") else "") + ")"
+        args += [u["id"]] + ([u["dept"]] if u.get("dept") else [])
+    return db.rows(con.execute(q + " ORDER BY date, COALESCE(time, '')", args))
 
 
 @require()
@@ -200,7 +207,7 @@ async def dashboard(request: Request):
             out["my_awaiting_slip"] = db.rows(con.execute(
                 """SELECT b.id, b.offence, b.status, s.name, s.class, s.reg FROM bookings b JOIN students s ON s.id = b.student_id
                    WHERE b.prefect_id = ? AND b.status = 'Awaiting slip' ORDER BY b.created_at DESC""", (u["id"],)))
-        out["events"] = _events_between(con, t.isoformat(), (t + timedelta(days=20)).isoformat(), True)[:6]
+        out["events"] = _events_between(con, t.isoformat(), (t + timedelta(days=20)).isoformat(), u)[:6]
         out["news"] = db.rows(con.execute("SELECT * FROM news ORDER BY date DESC LIMIT 3"))
         if u["role"] == "teacher":   # the processing queue is for teachers only
             out["to_process"] = db.rows(con.execute(
@@ -231,7 +238,7 @@ async def calendar(request: Request):
     if dbb < da or (dbb - da).days > 62:
         return err("Ask for up to two months at a time.")
     with db.tx() as con:
-        out = {"events": _events_between(con, a, b, u is not None), "duties": []}
+        out = {"events": _events_between(con, a, b, u), "duties": []}
         if u and u["role"] != "teacher":
             out["duties"] = my_duties(con, u, da, dbb)["duties"]
         ts = _term_start(con)
@@ -255,7 +262,7 @@ async def students_search(request: Request):
                 args.append(int(m.group(2)))
             res = db.rows(con.execute(sql + " ORDER BY reg LIMIT 40", args))
         elif len(q) >= 2:
-            res = db.rows(con.execute("SELECT * FROM students WHERE active = 1 AND name LIKE ? ORDER BY class, reg LIMIT 25", (f"%{q}%",)))
+            res = db.rows(con.execute("SELECT * FROM students WHERE active = 1 AND LOWER(name) LIKE ? ORDER BY class, reg LIMIT 25", (f"%{q.lower()}%",)))
             if not res:  # fuzzy fallback for misspellings
                 from .ocr.match import name_sim
                 allst = db.rows(con.execute("SELECT * FROM students WHERE active = 1"))
@@ -669,7 +676,7 @@ async def rosters(request: Request):
 
 # ---------------- management ----------------
 
-@require(*MANAGERS)
+@require(*VWTS_ALL)   # the name list and warnings are Student Standards' own data
 async def import_namelist(request: Request):
     form = await request.form(max_part_size=MAX_UPLOAD)
     f = form.get("file")
@@ -705,7 +712,7 @@ async def import_roster(request: Request):
 @require(*MANAGERS)
 async def users_list(request: Request):
     with db.tx() as con:
-        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, active FROM users ORDER BY role, name"))})
+        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, dept, position, active FROM users ORDER BY role, name")), "depts": list(auth.DEPTS)})
 
 
 @require(*MANAGERS)
@@ -728,9 +735,44 @@ async def users_create(request: Request):
     with db.tx() as con:
         if con.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
             return err("There's already an account with that email.")
-        con.execute("INSERT INTO users(id, email, name, role, class, reg, password_hash, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                    (db.new_id(), email, name, role, s(b.get("class"), 4).upper() or None, reg, auth.hash_password(temp), db.now()))
+        dept = s(b.get("dept"), 60)
+        con.execute("INSERT INTO users(id, email, name, role, class, reg, dept, position, password_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (db.new_id(), email, name, role, s(b.get("class"), 4).upper() or None, reg, dept if dept in auth.DEPTS else None,
+                     s(b.get("position"), 60) or None, auth.hash_password(temp), db.now()))
     return JSONResponse({"ok": True, "temporary_password": temp})
+
+
+@require(*MANAGERS)
+async def users_import(request: Request):
+    """Create many logins from a CSV (columns email,name,role,class,reg,dept,position). Returns the temporary passwords once."""
+    import secrets
+    from .cli import create_user
+    actor = request.state.user
+    form = await request.form(max_part_size=MAX_UPLOAD)
+    f = form.get("file")
+    if not f or not hasattr(f, "read"):
+        return err("Choose a CSV file.")
+    try:
+        rows = list(csv.DictReader(io.StringIO((await f.read()).decode("utf-8-sig"))))
+    except Exception:
+        return err("Couldn't read that file. Save it as CSV (UTF-8).")
+    if not rows or not {"email", "name", "role"} <= set(rows[0]):
+        return err("The first row must have the columns email, name and role (class, reg, dept and position are optional).")
+    if len(rows) > 500:
+        return err("Up to 500 logins at a time.")
+    made, skipped = [], []
+    for r in rows:
+        email, name, role = (r.get("email") or "").strip().lower(), " ".join((r.get("name") or "").split()), (r.get("role") or "").strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or not name or role not in auth.ROLES:
+            skipped.append({"email": email, "why": "needs a valid email, a name and a role"}); continue
+        if role == "teacher" and actor["role"] != "teacher":
+            skipped.append({"email": email, "why": "only a teacher can create teachers"}); continue
+        dept = (r.get("dept") or "").strip()
+        reg = (r.get("reg") or "").strip()
+        pw = await run_in_threadpool(create_user, email, name, role, (r.get("class") or "").strip()[:4], int(reg) if reg.isdigit() else None,
+                                     None, True, dept if dept in auth.DEPTS else None, (r.get("position") or "").strip()[:60] or None)
+        (made.append({"email": email, "name": name, "temporary_password": pw}) if pw else skipped.append({"email": email, "why": "already has a login"}))
+    return JSONResponse({"created": made, "skipped": skipped})
 
 
 @require(*MANAGERS)
@@ -757,6 +799,11 @@ async def users_update(request: Request):
                 if actor["role"] == "teacher" and n <= 1:
                     return err("You're the only teacher. Make another teacher account first, or Bookings to process will have no one.")
             con.execute("UPDATE users SET role = ? WHERE id = ?", (role, uid))
+        if "dept" in b:
+            dept = s(b["dept"], 60)
+            con.execute("UPDATE users SET dept = ? WHERE id = ?", (dept if dept in auth.DEPTS else None, uid))
+        if "position" in b:
+            con.execute("UPDATE users SET position = ? WHERE id = ?", (s(b["position"], 60) or None, uid))
         if "active" in b:
             if uid == actor["id"]:
                 return err("You can't deactivate your own account.")
@@ -768,8 +815,13 @@ async def users_update(request: Request):
     return JSONResponse(out)
 
 
-@require(*MANAGERS)
+@require(*VWTS_ALL)
 async def settings_get(request: Request):
+    if request.state.user["role"] == "standards":     # standards see only the VWTS side of settings
+        with db.tx() as con:
+            st = db.settings(con)
+            n = {k: con.execute(f"SELECT COUNT(*) FROM {k}").fetchone()[0] for k in ("students", "warnings")}
+        return JSONResponse({"settings": {k: st.get(k, "") for k in ("vwts_rule", "phrases")}, "counts": n})
     from .ocr import dataset
     from .ocr.textocr import engine
     from .ocr.pipeline import char_model
@@ -782,12 +834,15 @@ async def settings_get(request: Request):
         report = json.loads(rp.read_text())
     eng = engine()
     return JSONResponse({"settings": st, "counts": counts, "ocr": {"engine": eng.name if eng.ok else "none", "char_model": char_model.available,
-                         "char_report": report, "dataset": dataset.stats(), "smtp": bool(config.SMTP_HOST)}})
+                         "char_report": report, "dataset": dataset.stats(), "smtp": bool(config.SMTP_HOST),
+                         "cloud": __import__("backend.ocr.cloudread", fromlist=["status"]).status()}})
 
 
-@require(*MANAGERS)
+@require(*VWTS_ALL)
 async def settings_put(request: Request):
     b = await body(request)
+    if request.state.user["role"] == "standards":
+        b = {k: v for k, v in b.items() if k in ("vwts_rule", "phrases")}
     with db.tx() as con:
         if b.get("vwts_rule") in ("same", "any"):
             con.execute("UPDATE settings SET value = ? WHERE key = 'vwts_rule'", (b["vwts_rule"],))
@@ -795,13 +850,13 @@ async def settings_put(request: Request):
             v = s(b["term_start"], 10)
             if v and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
                 return err("Term start must be a date.")
-            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('term_start', ?)", (v,))
+            con.execute("INSERT INTO settings(key, value) VALUES ('term_start', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (v,))
         for k in ("teacher_ic_name", "teacher_ic_email"):
             if k in b:
                 con.execute("UPDATE settings SET value = ? WHERE key = ?", (s(b[k], 200), k))
         if "phrases" in b:
             lines = [" ".join(l.split())[:120] for l in str(b["phrases"] or "").splitlines()]
-            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('phrases', ?)",
+            con.execute("INSERT INTO settings(key, value) VALUES ('phrases', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                         ("\n".join(l for l in lines if l)[:6000],))
     return JSONResponse({"ok": True})
 
@@ -836,9 +891,17 @@ async def news_create(request: Request):
     return JSONResponse({"ok": True})
 
 
-@require(*MANAGERS)
+@require()
 async def events_create(request: Request):
     b = await body(request)
+    u = request.state.user
+    scope = s(b.get("scope"), 10) or "board"
+    if scope not in ("me", "dept", "board"):
+        return err("Choose who can see the event.")
+    if scope == "board" and u["role"] not in MANAGERS:
+        return err("Only exco and teachers can add events for the whole board.", 403)
+    if scope == "dept" and not u.get("dept"):
+        return err("Your account isn't in a department yet. Ask an exco member to set it in Admin.")
     d, e, t = s(b.get("date"), 10), s(b.get("end_date"), 10), s(b.get("time"), 20)
     if not s(b.get("title")) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
         return err("Add a title and a date.")
@@ -846,9 +909,23 @@ async def events_create(request: Request):
         return err("The end date must be on or after the start date.")
     eid = db.new_id()
     with db.tx() as con:
-        con.execute("INSERT INTO events(id, date, title, note, public, end_date, time) VALUES (?,?,?,?,?,?,?)",
-                    (eid, d, s(b.get("title"), 200), s(b.get("note"), 500), 1 if b.get("public") else 0, e if e and e != d else None, t or None))
+        con.execute("INSERT INTO events(id, date, title, note, public, end_date, time, owner_id, dept, scope) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (eid, d, s(b.get("title"), 200), s(b.get("note"), 500), 1 if (b.get("public") and scope == "board") else 0,
+                     e if e and e != d else None, t or None, u["id"], u.get("dept") if scope == "dept" else None, scope))
     return JSONResponse({"ok": True, "id": eid})
+
+
+@require()
+async def event_delete(request: Request):
+    u = request.state.user
+    with db.tx() as con:
+        ev = db.one(con.execute("SELECT owner_id FROM events WHERE id = ?", (request.path_params["id"],)))
+        if not ev:
+            return err("Not found.", 404)
+        if ev["owner_id"] != u["id"] and u["role"] not in MANAGERS:
+            return err("You can only delete events you added.", 403)
+        con.execute("DELETE FROM events WHERE id = ?", (request.path_params["id"],))
+    return JSONResponse({"ok": True})
 
 
 @require(*MANAGERS)
@@ -869,13 +946,20 @@ class SameOrigin(BaseHTTPMiddleware):
         if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
             host = request.headers.get("host", "")
-            if origin and origin.split("://", 1)[-1] != host:
+            if origin and origin.split("://", 1)[-1] != host and origin.split("://", 1)[-1].lower() not in config.ALLOWED_ORIGINS:
                 return err("Cross-site request blocked.", 403)
         resp = await call_next(request)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "same-origin")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         return resp
+
+
+async def health(request):
+    """For the host's health check: is the server up, and can it reach its database?"""
+    with db.tx() as con:
+        con.execute("SELECT 1").fetchone()
+    return JSONResponse({"ok": True})
 
 
 async def index(request):
@@ -979,21 +1063,44 @@ routes = [
     Route("/api/admin/roster", import_roster, methods=["POST"]),
     Route("/api/admin/users", users_list),
     Route("/api/admin/users", users_create, methods=["POST"]),
+    Route("/api/admin/users/import", users_import, methods=["POST"]),
     Route("/api/admin/users/{uid}", users_update, methods=["PATCH"]),
     Route("/api/admin/settings", settings_get),
     Route("/api/admin/settings", settings_put, methods=["PUT"]),
     Route("/api/admin/outbox", outbox),
     Route("/api/admin/tally", weekly_tally, methods=["POST"]),
     Route("/api/admin/news", news_create, methods=["POST"]),
+    Route("/api/events", events_create, methods=["POST"]),
+    Route("/api/events/{id}", event_delete, methods=["DELETE"]),
     Route("/api/admin/events", events_create, methods=["POST"]),
     Route("/api/admin/{kind}/{id}", delete_item, methods=["DELETE"]),
     Route("/api/lines/next", lines_next),
     Route("/api/lines/{lid}", lines_label, methods=["POST"]),
     Route("/", index),
+    Route("/api/health", health),
     Mount("/static", FreshStatic(directory=FRONTEND), name="static"),
 ]
 
+from . import persist
+persist.restore()      # on a host that wipes its disk: bring the saved data back first (does nothing on a laptop)
 db.init()
+persist.start()
+
+
+def _bootstrap_teacher():
+    """A brand-new site has no logins and a free host has no terminal, so the first teacher comes from settings:
+    PB_FIRST_TEACHER_EMAIL, PB_FIRST_TEACHER_NAME and PB_FIRST_TEACHER_PASSWORD (a temporary one, changed at first sign-in)."""
+    email, name, pw = (os.environ.get(k, "").strip() for k in ("PB_FIRST_TEACHER_EMAIL", "PB_FIRST_TEACHER_NAME", "PB_FIRST_TEACHER_PASSWORD"))
+    if not (email and pw):
+        return
+    with db.tx() as con:
+        if con.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            con.execute("INSERT INTO users(id, email, name, role, password_hash, must_change_password, created_at) VALUES (?,?,?,?,?,1,?)",
+                        (db.new_id(), email.lower(), name or "Teacher", "teacher", auth.hash_password(pw), db.now()))
+            log.info("created the first teacher login (%s)", email)
+
+
+_bootstrap_teacher()
 app = Starlette(routes=routes, middleware=[
     Middleware(SameOrigin),
     Middleware(SessionMiddleware, secret_key=config.SECRET_KEY, session_cookie="ripb_session",

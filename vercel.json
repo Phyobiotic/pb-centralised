@@ -1,0 +1,3 @@
+{
+  "rewrites": [{ "source": "/(.*)", "destination": "https://YOUR-HF-USERNAME-ripb-hub.hf.space/$1" }]
+}

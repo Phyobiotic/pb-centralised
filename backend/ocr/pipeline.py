@@ -160,6 +160,40 @@ def _cand(sc, s, parts):
             "parts": {k: (round(v, 2) if v is not None else None) for k, v in parts.items()}}
 
 
+def _cloud_second_opinion(r: SlipReading, photos: dict, classes, probs: dict) -> None:
+    """If the cloud reader is on, let it read the offender's and witness's name, reg no. and class from small crops.
+    Its answer replaces the local one only when it is usable (a real class, a real number); the name is always
+    matched to the name list afterwards, so a misread name is still caught. Any failure falls back to the local reader."""
+    from . import cloudread
+    if not cloudread.enabled():
+        return
+    want = {f: photos.get(f) for f in ("offender_name", "offender_reg", "offender_class", "witness_name", "witness_reg", "witness_class")}
+    out = cloudread.read_crops({f: im for f, im in want.items() if im is not None})
+    if out is None:
+        why = cloudread.last_error[0]
+        r.warnings.append("The cloud reader didn't answer, so these fields were read on this computer." + (f" ({why})" if why else ""))
+        return
+    r.engine += "+gemini"
+    if cloudread.status().get("test"):
+        r.warnings.append("Cloud reader in test mode: the name, reg no. and class pictures were sent to Google's free tier. Use made-up names only.")
+    for f, t in out.items():
+        old = r.fields.get(f, {})
+        if f.endswith("_name"):
+            t = _clean_name(t)
+            if t:
+                r.fields[f] = {**old, "text": t, "local": old.get("text", ""), "source": "gemini", "prefill": True, "unsure": False}
+        elif f.endswith("_class"):
+            c = cloudread.clean_class(t, classes)
+            if c:
+                r.fields[f] = {"text": c, "confidence": 0.95, "local": old.get("text", ""), "source": "gemini"}
+                probs[f] = [_onehot(c)] + list(probs.get(f) or [])
+        else:
+            g = cloudread.clean_reg(t)
+            if g:
+                r.fields[f] = {"text": g, "confidence": 0.95, "local": old.get("text", ""), "source": "gemini"}
+                probs[f] = [_onehot(g)] + list(probs.get(f) or [])
+
+
 def analyze(front: bytes, back: bytes | None, students, context: dict | None = None) -> SlipReading:
     """context: {"texts": past booking text, "offences": past offences} for the word checker."""
     r = SlipReading()
@@ -303,6 +337,8 @@ def analyze(front: bytes, back: bytes | None, students, context: dict | None = N
                     r.fields[f].update(read_as=text, text=sg[0]["text"], matched=True)
         else:
             r.fields[f] = {"text": "", "confidence": None}
+
+    _cloud_second_opinion(r, photos, classes, probs)
 
     r.fields["date"]["parsed"] = parse_date(r.fields["date"]["text"])
     r.fields["time"]["parsed"] = parse_time(r.fields["time"]["text"])

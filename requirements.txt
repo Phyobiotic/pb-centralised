@@ -3,6 +3,7 @@ starlette>=0.40,<2
 uvicorn>=0.30
 python-multipart>=0.0.9
 itsdangerous>=2.1
+psycopg[binary]>=3.1   # only used when PB_DATABASE_URL is set (Postgres / Supabase)
 openpyxl>=3.1
 # Slip reader (computer vision + trainable character model)
 opencv-python-headless>=4.8
