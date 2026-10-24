@@ -36,7 +36,22 @@ _load_dotenv()
 DATA_DIR = Path(os.environ.get("PB_DATA_DIR", ROOT / "data"))
 DB_PATH = DATA_DIR / "pb.db"
 # Postgres (Supabase) instead of the SQLite file. A secret: it holds the database password. See DEPLOY.md.
-DATABASE_URL = os.environ.get("PB_DATABASE_URL", "").strip()
+def _fix_db_url(u: str) -> str:
+    """A password with @ / ? # : in it breaks the address unless it is %-encoded. Encode it here so pasting it as it is works."""
+    from urllib.parse import quote, unquote
+    if "://" not in u or "@" not in u:
+        return u
+    scheme, rest = u.split("://", 1)
+    userinfo, host = rest.rsplit("@", 1)          # the host starts after the LAST @
+    if ":" not in userinfo:
+        return u
+    user, pw = userinfo.split(":", 1)
+    if unquote(pw) != pw:                         # already %-encoded: leave it alone
+        return u
+    return f"{scheme}://{user}:{quote(pw, safe='')}@{host}"
+
+
+DATABASE_URL = _fix_db_url(os.environ.get("PB_DATABASE_URL", "").strip())
 UPLOAD_DIR = DATA_DIR / "uploads"
 DATASET_DIR = DATA_DIR / "ocr_dataset"
 MODEL_DIR = DATA_DIR / "models"

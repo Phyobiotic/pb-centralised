@@ -271,3 +271,12 @@ def test_cloud_reader_can_read_the_whole_photos():
         assert not cloudread.full_enabled() and cloudread.read_slip(raw, None) is None
     finally:
         (config.CLOUD_READER, config.GEMINI_API_KEY, config.CLOUD_FULL, cloudread._post) = old
+
+
+def test_database_url_with_odd_password_characters():
+    from backend.config import _fix_db_url as f
+    assert f("postgresql://postgres.ab:pa@ss/w#rd2011@aws-0-x.pooler.supabase.com:5432/postgres") == \
+        "postgresql://postgres.ab:pa%40ss%2Fw%23rd2011@aws-0-x.pooler.supabase.com:5432/postgres"
+    assert f("postgresql://u:already%40encoded@h:5432/db") == "postgresql://u:already%40encoded@h:5432/db"
+    assert f("postgresql://u:plain@h:5432/db") == "postgresql://u:plain@h:5432/db"
+    assert f("") == ""
