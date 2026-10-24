@@ -174,7 +174,6 @@ def test_line_labels_follow_the_confirmed_text():
 
 def test_env_lines_allow_trailing_comments():
     from backend.config import _parse_env_line as p
-    assert p("PB_GEMINI_PAID=test     # free key, made-up names") == ("PB_GEMINI_PAID", "test")
     assert p("GEMINI_API_KEY=   # none yet") == ("GEMINI_API_KEY", "")
     assert p("GEMINI_API_KEY=aaa,bbb") == ("GEMINI_API_KEY", "aaa,bbb")
     assert p('SMTP_PASSWORD="pa #ss word" # note') == ("SMTP_PASSWORD", "pa #ss word")
@@ -187,16 +186,12 @@ def test_cloud_reader_is_gated_and_cleans_answers():
     from backend import config
     from backend.ocr import cloudread
     img = np.full((40, 200), 255, np.uint8)
-    old = (config.CLOUD_READER, config.GEMINI_API_KEY, config.GEMINI_PAID, cloudread._post)
-    config.GEMINI_TEST = False
+    old = (config.CLOUD_READER, config.GEMINI_API_KEY, cloudread._post)
     try:
         sent = []
         cloudread._post = lambda *a, **k: sent.append(1) or {}
-        config.CLOUD_READER, config.GEMINI_API_KEY, config.GEMINI_PAID = "gemini", "k", False
-        assert not cloudread.enabled() and cloudread.read_crops({"name": img}) is None and not sent   # free key: nothing is sent
-        config.GEMINI_PAID, config.GEMINI_TEST = False, True       # test mode: a free key with made-up names
-        assert cloudread.enabled() and cloudread.status()["test"] and "TEST MODE" in cloudread.status()["label"]
-        config.GEMINI_PAID, config.GEMINI_TEST = True, False
+        config.CLOUD_READER, config.GEMINI_API_KEY = "gemini", "k"
+        assert cloudread.enabled() and "TEST" not in cloudread.status()["label"]
 
         def fake(url, headers, body):
             assert "k" not in url and headers["x-goog-api-key"] == "k"                                  # the key never goes in the URL
@@ -222,7 +217,57 @@ def test_cloud_reader_is_gated_and_cleans_answers():
         used.clear(); cloudread._post = limited
         assert cloudread.read_crops({"name": img}) == {"name": "ok"} and len(used) == 2
     finally:
-        config.CLOUD_READER, config.GEMINI_API_KEY, config.GEMINI_PAID, cloudread._post = old
-        config.GEMINI_TEST = False
+        config.CLOUD_READER, config.GEMINI_API_KEY, cloudread._post = old
     assert cloudread.clean_class("2d", ["2D"]) == "2D" and cloudread.clean_class("9Z", None) == "" and cloudread.clean_class("2Q", None) == ""
     assert cloudread.clean_reg("No. 20") == "20" and cloudread.clean_reg("abc") == "" and cloudread.clean_reg("20000") == ""
+
+
+def test_cloud_reader_reads_offence_and_details_without_struck_words():
+    import numpy as np
+    from backend import config
+    from backend.ocr import cloudread
+    img = np.full((80, 400, 3), 255, np.uint8)
+    old = (config.CLOUD_READER, config.GEMINI_API_KEY, config.CLOUD_TEXT, cloudread._post)
+    try:
+        config.CLOUD_READER, config.GEMINI_API_KEY, config.CLOUD_TEXT = "gemini", "k", ""
+        assert cloudread.text_enabled()
+        seen = []
+        def fake(url, headers, body):
+            seen.append(body["contents"][0]["parts"][0]["text"])
+            return {"candidates": [{"content": {"parts": [{"text": '{"offence": "Eating in the toilet", "details": "This is a test.\\n\\nHe ate a kit-kat."}'}]}}]}
+        cloudread._post = fake
+        out = cloudread.read_crops({"offence": img, "details": img})
+        assert out == {"offence": "Eating in the toilet", "details": "This is a test.\nHe ate a kit-kat."}
+        assert "crossed out" in seen[0]
+        config.CLOUD_TEXT = "off"
+        assert not cloudread.text_enabled()
+    finally:
+        (config.CLOUD_READER, config.GEMINI_API_KEY, config.CLOUD_TEXT, cloudread._post) = old
+
+
+def test_cloud_reader_can_read_the_whole_photos():
+    import json as _j
+    import cv2
+    import numpy as np
+    from backend import config
+    from backend.ocr import cloudread
+    ok, buf = cv2.imencode(".jpg", np.full((120, 200, 3), 255, np.uint8))
+    raw = buf.tobytes()
+    old = (config.CLOUD_READER, config.GEMINI_API_KEY, config.CLOUD_FULL, cloudread._post)
+    try:
+        config.CLOUD_READER, config.GEMINI_API_KEY, config.CLOUD_FULL = "gemini", "k", ""
+        assert cloudread.full_enabled()
+        seen = {}
+        def fake(url, headers, body):
+            seen["parts"] = body["contents"][0]["parts"]
+            ans = {k: "" for k in cloudread.SLIP_FIELDS}
+            ans.update(offender_name="Tan Jia Hui", offence="Eating in the toilet", details="Line one.\nLine two.")
+            return {"candidates": [{"content": {"parts": [{"text": _j.dumps(ans)}]}}]}
+        cloudread._post = fake
+        out = cloudread.read_slip(raw, raw)
+        assert out["offender_name"] == "Tan Jia Hui" and out["details"] == "Line one.\nLine two."
+        assert sum(1 for p in seen["parts"] if "inline_data" in p) == 2 and "crossed out" in seen["parts"][0]["text"]
+        config.CLOUD_FULL = "off"
+        assert not cloudread.full_enabled() and cloudread.read_slip(raw, None) is None
+    finally:
+        (config.CLOUD_READER, config.GEMINI_API_KEY, config.CLOUD_FULL, cloudread._post) = old

@@ -72,15 +72,15 @@ TROCR_MODEL = os.environ.get("PB_TROCR_MODEL", "microsoft/trocr-base-handwritten
 LM_MODEL = os.environ.get("PB_LM_MODEL", "distilgpt2")
 LM_WEIGHT = float(os.environ.get("PB_LM_WEIGHT", "1.0") or 1.0)
 LM_FUSION = float(os.environ.get("PB_LM_FUSION", "0") or 0)   # context while reading each line (0 = off; try pb evaltext)
-# Cloud reader (off by default). When on, ONLY the cropped name, reg no. and class of the offender and witness are
-# sent to Google's Gemini; never the whole photo, the signature, the details, or the name list. PDPA: Google's free
-# tier uses what it receives to improve its products and may have people read it, so student data may only go to a
-# PAID key. Gemini won't be used until PB_GEMINI_PAID=1 says the key belongs to a billing-enabled project.
+# Cloud reader (off by default): set PB_CLOUD_READER=gemini and GEMINI_API_KEY to turn it on.
 CLOUD_READER = os.environ.get("PB_CLOUD_READER", "off").strip().lower()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-GEMINI_PAID = os.environ.get("PB_GEMINI_PAID", "0") == "1"
-GEMINI_TEST = os.environ.get("PB_GEMINI_PAID", "0").strip().lower() == "test"   # free key, made-up names only
+# PB_CLOUD_TEXT: also let Gemini read the offence and details boxes (it ignores crossed-out words). On by default; set off to keep them local.
+CLOUD_TEXT = os.environ.get("PB_CLOUD_TEXT", "").strip().lower()
+# PB_CLOUD_FULL: send Gemini the whole front and back photos instead of small crops (keeps letter tails and nothing is cut off).
+# On by default; set off to send only small crops.
+CLOUD_FULL = os.environ.get("PB_CLOUD_FULL", "").strip().lower()
 # Keeping data on a host whose disk is wiped on restart (a free one): mirror it to a private Supabase Storage bucket.
 # Use the project's service_role key; it must only ever live in the host's secret settings, never in git or a browser.
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")

@@ -1,6 +1,7 @@
-# The RIPB Hub server (pages + API + slip reader) as one container, written for a free Hugging Face Space (Docker).
-# The disk is wiped on every restart, so backend/persist.py mirrors the data to a private Supabase Storage bucket.
-# Build without TrOCR (smaller, quicker, weaker on names):  --build-arg WITH_TROCR=0
+# The RIPB Hub server (pages + API + slip reader) as one container. Written for Render's free web service (512 MB RAM),
+# and works on any Docker host: it listens on $PORT (default 7860). The disk is wiped on every restart, so the data is in
+# Supabase (Postgres + a private Storage bucket). TrOCR needs about 2 GB of RAM, so it is left out by default and Gemini
+# reads the slip. With a bigger host build with:  --build-arg WITH_TROCR=1
 FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 user
@@ -10,7 +11,7 @@ ENV HOME=/home/user PATH=/home/user/.local/bin:$PATH PYTHONUNBUFFERED=1 \
 WORKDIR /home/user/app
 COPY --chown=user requirements.txt requirements-trocr.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-ARG WITH_TROCR=1
+ARG WITH_TROCR=0
 RUN if [ "$WITH_TROCR" = "1" ]; then \
       pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && \
       pip install --no-cache-dir -r requirements-trocr.txt && \
@@ -19,4 +20,4 @@ RUN if [ "$WITH_TROCR" = "1" ]; then \
 COPY --chown=user backend backend
 COPY --chown=user frontend frontend
 EXPOSE 7860
-CMD ["python", "-m", "backend.serve", "--host", "0.0.0.0", "--port", "7860"]
+CMD ["sh", "-c", "python -m backend.serve --host 0.0.0.0 --port ${PORT:-7860}"]

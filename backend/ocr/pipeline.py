@@ -39,6 +39,7 @@ class SlipReading:
     fields: dict = field(default_factory=dict)       # field -> {"text", "confidence"}
     candidates: list = field(default_factory=list)   # offender suggestions
     matches: dict = field(default_factory=dict)      # "prefect"/"witness" -> best name-list match
+    witness_candidates: list = field(default_factory=list)   # witness suggestions (name + reg no. + class, like the offender)
     engine: str = ""
     warnings: list = field(default_factory=list)
     crops: dict = field(default_factory=dict)        # field -> handwriting mask (kept server-side)
@@ -160,25 +161,40 @@ def _cand(sc, s, parts):
             "parts": {k: (round(v, 2) if v is not None else None) for k, v in parts.items()}}
 
 
-def _cloud_second_opinion(r: SlipReading, photos: dict, classes, probs: dict) -> None:
+def _cloud_second_opinion(r: SlipReading, photos: dict, classes, probs: dict, known_offences=(), front=None, back=None) -> None:
     """If the cloud reader is on, let it read the offender's and witness's name, reg no. and class from small crops.
     Its answer replaces the local one only when it is usable (a real class, a real number); the name is always
     matched to the name list afterwards, so a misread name is still caught. Any failure falls back to the local reader."""
     from . import cloudread
     if not cloudread.enabled():
         return
-    want = {f: photos.get(f) for f in ("offender_name", "offender_reg", "offender_class", "witness_name", "witness_reg", "witness_class")}
-    out = cloudread.read_crops({f: im for f, im in want.items() if im is not None})
+    fields = ["offender_name", "offender_reg", "offender_class", "witness_name", "witness_reg", "witness_class"]
+    if cloudread.text_enabled():
+        fields += ["offence", "details"]
+    out = cloudread.read_slip(front, back) if cloudread.full_enabled() else None     # whole photos, nothing cropped
+    if out is None:
+        want = {f: photos.get(f) for f in fields}
+        out = cloudread.read_crops({f: im for f, im in want.items() if im is not None})
     if out is None:
         why = cloudread.last_error[0]
         r.warnings.append("The cloud reader didn't answer, so these fields were read on this computer." + (f" ({why})" if why else ""))
         return
     r.engine += "+gemini"
-    if cloudread.status().get("test"):
-        r.warnings.append("Cloud reader in test mode: the name, reg no. and class pictures were sent to Google's free tier. Use made-up names only.")
     for f, t in out.items():
         old = r.fields.get(f, {})
-        if f.endswith("_name"):
+        if f in ("location", "date", "time"):
+            if t:
+                r.fields[f] = {**old, "text": t, "local": old.get("text", ""), "source": "gemini", "confidence": 0.9, "prefill": True, "unsure": False}
+        elif f in ("offence", "details"):
+            if t:
+                r.fields[f] = {**old, "text": t, "read_as": old.get("text", ""), "source": "gemini", "confidence": 0.9,
+                               "prefill": True, "unsure": False, "fixed": 0, "matched": False}
+                if f == "offence":
+                    sg = spell.suggest_offences(t, known_offences)
+                    r.fields[f]["suggestions"] = sg
+                    if sg and sg[0]["score"] >= 0.85 and (len(sg) == 1 or sg[0]["score"] - sg[1]["score"] >= 0.08):
+                        r.fields[f].update(read_as=t, text=sg[0]["text"], matched=True)
+        elif f.endswith("_name"):
             t = _clean_name(t)
             if t:
                 r.fields[f] = {**old, "text": t, "local": old.get("text", ""), "source": "gemini", "prefill": True, "unsure": False}
@@ -338,7 +354,7 @@ def analyze(front: bytes, back: bytes | None, students, context: dict | None = N
         else:
             r.fields[f] = {"text": "", "confidence": None}
 
-    _cloud_second_opinion(r, photos, classes, probs)
+    _cloud_second_opinion(r, photos, classes, probs, known_offences, front, back)
 
     r.fields["date"]["parsed"] = parse_date(r.fields["date"]["text"])
     r.fields["time"]["parsed"] = parse_time(r.fields["time"]["text"])
@@ -352,9 +368,17 @@ def analyze(front: bytes, back: bytes | None, students, context: dict | None = N
                              class_probs=probs.get(f"{prefix}_class"), reg_probs=probs.get(f"{prefix}_reg"), top=top)
     r.candidates = [_cand(*t) for t in rank("offender") if t[0] > 0]
     for who in ("prefect", "witness"):
-        if masks.get(f"{who}_name") is not None and masks[f"{who}_name"].sum() < 40 and masks[f"{who}_reg"].sum() < 40:
+        written = any(r.fields.get(f"{who}_{k}", {}).get("source") == "gemini" and r.fields[f"{who}_{k}"].get("text") for k in ("name", "reg", "class"))
+        if not written and masks.get(f"{who}_name") is not None and masks[f"{who}_name"].sum() < 40 and masks[f"{who}_reg"].sum() < 40:
             continue  # nothing written (witness is optional)
-        top = rank(who, top=2)
+        top = rank(who, top=5)
+        if who == "witness":
+            # the witness is crosschecked like the offender: name, reg no. and class each count toward the match
+            r.witness_candidates = [_cand(*t) for t in top if t[0] > 0.3]
+            if r.witness_candidates:
+                r.matches[who] = r.witness_candidates[0]
+            continue
+        top = top[:2]
         if top and top[0][0] > 0.5 and (len(top) == 1 or top[0][0] - top[1][0] >= 0.05):
             r.matches[who] = _cand(*top[0])
     return r

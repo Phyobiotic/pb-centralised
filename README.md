@@ -69,25 +69,15 @@ witness's **name, reg no. and class** go to Google's Gemini. The whole photo, th
 the prefect's name and the name list are never sent, and the match against the name list still happens here.
 If Google can't be reached, the local reader's answer is used.
 
-**PDPA: use a paid key.** Google's free tier uses what it receives to improve its products, lets people read it,
-and its terms say not to send personal information. A paid key (a Google Cloud project with billing turned on) is
-not used that way. This costs a few cents per thousand slips. The site refuses to use Gemini until
-`PB_GEMINI_PAID=1` says the key is a paid one, so a free key can't be used by accident. Check with your teacher
-or the school's data protection officer first.
-
-1. In Google AI Studio, create a key in a project that has billing enabled.
+1. In Google AI Studio, create an API key.
 2. Put this in `.env`, then restart `run.bat`:
    ```
    PB_CLOUD_READER=gemini
    GEMINI_API_KEY=your-key
    GEMINI_MODEL=gemini-3.5-flash-lite
-   PB_GEMINI_PAID=1
    ```
    Several keys? Put them in one line, separated by commas (`GEMINI_API_KEY=keya,keyb`). Calls take turns between
    them, and if one is rate-limited or refused the next is tried.
-   To try it with a **free** key before billing is set up, use `PB_GEMINI_PAID=test` instead of `1`. This is for made-up
-   names only (never real students): Google's free tier may be read by people and used to improve its products.
-   Every slip read in test mode shows a reminder, and Admin says TEST MODE. Switch to `1` with a paid key before real use.
 3. Admin → Settings → Slip reader shows "Cloud reader" with what is on.
 4. To compare with the local reader on lines you have labelled (Teach the reader): `pb cloudtest`.
 
@@ -223,4 +213,4 @@ school approves, and don't put it in a public repository. Bookings and slip phot
 teacher accounts and to the prefect who made the booking.
 
 ## Putting it online
-See DEPLOY.md: a free Hugging Face Space for the server, the data saved to your Supabase project's Storage, Vercel optionally in front.
+See DEPLOY.md: a free Render web service for the server, the data in your Supabase project (Postgres + Storage), Vercel optionally in front.

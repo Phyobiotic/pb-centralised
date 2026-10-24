@@ -1,0 +1,31 @@
+# Render "Blueprint": New + > Blueprint > pick this repo. Free web service, no card needed.
+# Secrets marked sync:false are asked for in Render's dashboard; they are never kept in this file.
+services:
+  - type: web
+    name: ripb-hub
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PB_DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PB_FIRST_TEACHER_EMAIL
+        sync: false
+      - key: PB_FIRST_TEACHER_NAME
+        sync: false
+      - key: PB_FIRST_TEACHER_PASSWORD
+        sync: false
+      - key: PB_SECRET_KEY
+        generateValue: true
+      - key: PB_CLOUD_READER
+        value: gemini
+      - key: PB_GEMINI_PAID
+        value: test
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite

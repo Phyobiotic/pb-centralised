@@ -368,6 +368,7 @@ function showForm(st, attach) {
   const v = k => esc(f[k]?.text || "");
   const wm = st.reading?.matches?.witness, pm = st.reading?.matches?.prefect;
   const cands = st.reading?.candidates || [];
+  const wcands = st.reading?.witness_candidates || [];
   // Fill text the reader is sure of; flag the rest so the prefect checks it.
   const val = k => f[k]?.prefill ? `value="${v(k)}"` : (f[k]?.text ? `placeholder="Read as: ${v(k)}"` : "");
   const flag = k => {
@@ -396,7 +397,8 @@ function showForm(st, attach) {
     ${!attach && cands.length > 1 ? `<div class="full"><span class="small muted">Other possible matches</span><div class="chips" id="o-alts">${cands.slice(1, 5).map((c, i) => `<button type="button" class="chip" data-i="${i + 1}">${esc(c.name)} (${c.reg}) ${esc(c.class)}</button>`).join("")}</div></div>` : ""}
     <div class="full"><h2>Witness <span class="small muted">(if any)</span></h2></div>
     <div class="full form person">${person("w", wm || (f.witness_name?.text ? { name: f.witness_name.text, reg: f.witness_reg?.text, class: f.witness_class?.text } : null))}</div>
-    <div class="full" id="w-status">${wm ? `<span class="hint">Matched to the name list. Check it's right.</span>` : ""}</div>
+    <div class="full" id="w-status"></div>
+    ${wcands.length > 1 ? `<div class="full"><span class="small muted">Other possible matches</span><div class="chips" id="w-alts">${wcands.slice(1, 5).map((c, i) => `<button type="button" class="chip" data-i="${i + 1}">${esc(c.name)} (${c.reg}) ${esc(c.class)}</button>`).join("")}</div></div>` : ""}
     ${pm && pm.name.toLowerCase() !== ME.name.toLowerCase() ? `<div class="full note warn">The prefect on the slip looks like ${who(pm)}, not you. Only submit slips you issued.</div>` : ""}
     <div class="full"><h2>Booking</h2></div>
     <label>Location<input id="b-location" ${val("location")}>${flag("location")}</label>
@@ -426,7 +428,7 @@ function showForm(st, attach) {
     if (cls && reg) hit = (await api(`/api/students?q=${encodeURIComponent(cls + " " + reg)}`)).students[0] || null;
     if (!hit && name.length >= 2) {
       const res = (await api(`/api/students?q=${encodeURIComponent(name)}`)).students;
-      hit = res.find(x => (!cls || x.class === cls) && (!reg || String(x.reg) === reg)) || (res.length === 1 ? res[0] : null);
+      hit = res.find(x => (!cls || x.class === cls) && (!reg || String(x.reg) === reg)) || (res.length === 1 && (!cls || res[0].class === cls) ? res[0] : null);
     }
     return hit;
   }
@@ -445,9 +447,14 @@ function showForm(st, attach) {
   const fit = () => { det.style.height = "auto"; det.style.height = det.scrollHeight + 2 + "px"; };
   det.addEventListener("input", fit); requestAnimationFrame(fit);
   let wt;
+  // Witness: same check as the offender (name, reg no. and class against the name list). Optional, so never blocks submitting.
+  const wstatus = s => status($("#w-status"), s, !!($("#w-name").value.trim() || $("#w-reg").value.trim() || $("#w-cls").value.trim()));
+  wstatus(wm || null);
+  $$("#w-alts .chip").forEach(b => b.onclick = () => { const c = wcands[+b.dataset.i]; fill("w", c); wstatus(c); });
+  if (!wm && ($("#w-name").value.trim() || $("#w-reg").value.trim() || $("#w-cls").value.trim())) resolve("w").then(wstatus);
   ["name", "reg", "cls"].forEach(k => $(`#w-${k}`).addEventListener("input", () => {
     clearTimeout(wt);
-    wt = setTimeout(async () => { const s = await resolve("w"); status($("#w-status"), s, !!$("#w-name").value.trim()); }, 300);
+    wt = setTimeout(async () => wstatus(await resolve("w")), 300);
   }));
 
   form.onsubmit = async e => {
