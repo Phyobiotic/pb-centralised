@@ -4,6 +4,7 @@ Run:  python -m backend.serve      (or run.bat)
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -29,6 +30,7 @@ from .auth import MANAGERS, VWTS_ALL, require
 
 log = logging.getLogger("pb")
 FRONTEND = config.ROOT / "frontend"
+_READ_LOCK = asyncio.Lock()
 MAX_UPLOAD = 15 * 1024 * 1024
 SLIP_TYPES = ["Attire", "Hair", "Electronics Usage", "Others"]
 STATUSES = ["Awaiting slip", "Submitted", "Under review", "Processed", "Rejected"]
@@ -417,7 +419,8 @@ async def slip_read(request: Request):
         context = _speller_context(con)
     from .ocr.pipeline import analyze
     try:
-        reading = await run_in_threadpool(analyze, fb, bb, students, context)
+        async with _READ_LOCK:          # one slip at a time: two reads at once would need twice the memory of a small host
+            reading = await run_in_threadpool(analyze, fb, bb, students, context)
     except ValueError as e:
         return err(str(e))
     rid = db.new_id()

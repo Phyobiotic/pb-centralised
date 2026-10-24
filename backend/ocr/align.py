@@ -14,6 +14,7 @@ import numpy as np
 
 from .layout import BACK_SIZE, FRONT_SIZE, TEMPLATE_DIR
 
+DETECT_SIDE = 1300  # feature detection runs on a copy this big (memory); the warp uses the full photo
 MAX_SIDE = 1800  # photos are downscaled to this before matching
 FLAT_EXTRA = 1.35  # the continuous view is this much wider than the template, so text past the edge isn't lost
 PAD = 60           # reading views get this much extra slip above and below, so writing that strays out isn't cut off
@@ -152,17 +153,30 @@ def align(img: np.ndarray, side: str) -> Aligned:
     tpl, kt, dt = _template(side)
     W, Ht = FRONT_SIZE if side == "front" else BACK_SIZE
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    # Feature detection is what needs the memory (SIFT builds an image pyramid), so it looks at a smaller copy;
+    # the points are scaled back, and the slip itself is still warped from the full-size photo.
+    k_det = min(1.0, DETECT_SIDE / max(gray.shape))
+    if k_det < 1.0:
+        gray = cv2.resize(gray, None, fx=k_det, fy=k_det, interpolation=cv2.INTER_AREA)
     sift = cv2.SIFT_create(6000)
     kp, des = sift.detectAndCompute(gray, None)
+    del gray
     if des is not None and len(kp) > 20:
         # Exact matching and a fixed random seed, so the same photo always lines up the same way.
         cv2.setRNGSeed(12345)
-        matches = cv2.BFMatcher(cv2.NORM_L2).knnMatch(des, dt, k=2)
+        # In chunks: one big knnMatch builds a table of (photo features x template features) that needs ~300 MB,
+        # more than a small free host has. Same answers, a fraction of the memory.
+        bf, matches = cv2.BFMatcher(cv2.NORM_L2), []
+        for i in range(0, len(des), 300):
+            for m in bf.knnMatch(des[i:i + 300], dt, k=2):
+                for x in m:
+                    x.queryIdx += i
+                matches.append(m)
         pairs = [m for m in matches if len(m) == 2]
 
         def pts(ratio):
             good = [a for a, b in pairs if a.distance < ratio * b.distance]
-            return (np.float32([kp[a.queryIdx].pt for a in good]), np.float32([kt[a.trainIdx].pt for a in good]))
+            return (np.float32([kp[a.queryIdx].pt for a in good]) / k_det, np.float32([kt[a.trainIdx].pt for a in good]))
 
         src, dst = pts(0.78)
         if len(src) >= 12:

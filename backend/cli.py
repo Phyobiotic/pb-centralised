@@ -50,6 +50,7 @@ def main(argv=None):
     p = sub.add_parser("reset-password"); p.add_argument("email")
     p = sub.add_parser("backup"); p.add_argument("folder", nargs="?")
     sub.add_parser("push-models")
+    p = sub.add_parser("migrate"); p.add_argument("sqlite_file", nargs="?")
     p = sub.add_parser("set-role"); p.add_argument("email"); p.add_argument("role", choices=auth.ROLES)
     p.add_argument("--name"); p.add_argument("--class", dest="cls"); p.add_argument("--reg", type=int); p.add_argument("--dept"); p.add_argument("--position")
     a = ap.parse_args(argv)
@@ -79,6 +80,16 @@ def main(argv=None):
         with open("new-passwords.csv", "w", newline="") as f:
             csv.writer(f).writerows([("email", "temporary_password"), *out])
         print(f"created {len(out)} users; temporary passwords written to new-passwords.csv (hand them out, then delete the file)")
+    elif a.cmd == "migrate":
+        from pathlib import Path
+        from . import config, migrate, persist
+        src = Path(a.sqlite_file) if a.sqlite_file else config.DB_PATH
+        print(f"Copying {src} into Postgres ...")
+        migrate.copy(src)
+        if persist.enabled():
+            print("Sending slip photos and models to the Supabase bucket ...")
+            persist.sync_once()
+        print("Done. Run it again any time: rows already copied are skipped.")
     elif a.cmd == "push-models":
         from . import persist
         persist.push_models()

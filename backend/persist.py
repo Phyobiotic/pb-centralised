@@ -35,6 +35,7 @@ _state: dict[str, int] = {}          # remote path -> local mtime (ns) already u
 _db_sig: list = [None]
 _lock = threading.Lock()
 _started = [False]
+_bucket_ready = [False]
 
 
 def enabled() -> bool:
@@ -141,6 +142,9 @@ def sync_once():
         return
     with _lock:
         try:
+            if not _bucket_ready[0]:
+                _bucket()                      # the private bucket must exist before anything is put in it
+                _bucket_ready[0] = True
             sig = _sig()
             if not db.IS_PG and config.DB_PATH.exists() and sig != _db_sig[0]:
                 with tempfile.TemporaryDirectory() as d:
@@ -171,7 +175,8 @@ def sync_once():
                     pass
                 _state.pop(key, None)
         except Exception as e:
-            log.error("sync failed (%s); will try again", type(e).__name__)
+            code = f" HTTP {e.code} {e.reason}" if isinstance(e, urllib.error.HTTPError) else (f" {e.reason}" if isinstance(e, urllib.error.URLError) else "")
+            log.error("sync failed (%s%s); will try again", type(e).__name__, code)   # never the key
 
 
 def _loop():

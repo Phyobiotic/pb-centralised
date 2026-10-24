@@ -31,13 +31,16 @@ const icon = k => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" s
 
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), 3000); }
 
+let RID = 0;   // counts page loads; a page that was slow to load is dropped if the prefect has already moved on
 async function api(path, opts = {}) {
+  const mine = RID;
   const o = { credentials: "same-origin", headers: {}, ...opts };
   if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers["Content-Type"] = "application/json"; delete o.json; }
   const r = await fetch(path, o);
   let data = {};
   try { data = await r.json(); } catch (e) { /* non-JSON */ }
   if (r.status === 401 && ME) { ME = null; location.hash = "login"; }
+  if (mine !== RID && (!o.method || o.method === "GET")) throw Object.assign(new Error("stale page"), { stale: true });
   if (!r.ok) throw new Error(data.error || `Something went wrong (${r.status}).`);
   return data;
 }
@@ -88,6 +91,7 @@ function nav(cur) {
   $("#signout")?.addEventListener("click", async e => { e.preventDefault(); await api("/api/logout", { method: "POST" }); ME = null; location.hash = "login"; });
 }
 async function render() {
+  const my = ++RID;
   const { page, arg } = parseHash();
   const P = PAGES[page] || (ME ? PAGES.dash : PAGES.login);   // an old #home link lands on the dashboard (or the sign-in page)
   if (P.auth && !ME) { location.hash = "login"; return; }
@@ -96,8 +100,8 @@ async function render() {
   nav(page);
   document.title = `${P.t} · RIPB Hub`;
   try { await P.f($("#app"), arg); }
-  catch (e) { $("#app").innerHTML = `<div class="note bad">${esc(e.message)}</div>`; }
-  window.scrollTo(0, 0);
+  catch (e) { if (e.stale || my !== RID) return; $("#app").innerHTML = `<div class="note bad">${esc(e.message)}</div>`; }
+  if (my === RID) window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", render);
 (async () => { try { ME = (await api("/api/me")).user; } catch (e) { ME = null; } render(); })();

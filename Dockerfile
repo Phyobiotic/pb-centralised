@@ -7,7 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr &
 RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user PATH=/home/user/.local/bin:$PATH PYTHONUNBUFFERED=1 \
-    PB_DATA_DIR=/home/user/data PB_HTTPS=1 FORWARDED_ALLOW_IPS=* HF_HOME=/home/user/hf
+    PB_DATA_DIR=/home/user/data PB_HTTPS=1 FORWARDED_ALLOW_IPS=* HF_HOME=/home/user/hf \
+    MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=65536
 WORKDIR /home/user/app
 COPY --chown=user requirements.txt requirements-trocr.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
