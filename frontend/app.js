@@ -123,7 +123,17 @@ async function render() {
   if (my === RID) { app.classList.remove("busy"); window.scrollTo(0, 0); }
 }
 window.addEventListener("hashchange", render);
-(async () => { try { ME = (await api("/api/me")).user; } catch (e) { ME = null; } render(); })();
+// Once the first page is up, quietly fetch the other pages' data so moving around is instant.
+function prefetch() {
+  if (!ME) return;
+  const m = CAL_MONTH || today().slice(0, 8) + "01", { gridStart, gridEnd } = calRange(m);
+  const urls = ["/api/dashboard", `/api/calendar?from=${gridStart}&to=${gridEnd}`, "/api/rosters", "/api/news",
+    ...(isPrefect() || hasPower() ? ["/api/warnings", "/api/bookings"] : []), ...(isManager() ? ["/api/admin/users", "/api/admin/settings"] : [])];
+  let i = 0;
+  const next = () => { if (i < urls.length) api(urls[i++]).catch(() => {}).finally(() => setTimeout(next, 250)); };
+  (window.requestIdleCallback || (f => setTimeout(f, 800)))(next);
+}
+(async () => { try { ME = (await api("/api/me")).user; } catch (e) { ME = null; } await render(); prefetch(); })();
 
 // Who a post (event or announcement) can go to: set by the server from the person's role, department and position.
 const targets = () => ME?.post_targets || { board: false, depts: [], wcs: [] };
@@ -148,13 +158,16 @@ function wireNewsForm(root, done) {
 
 let CAL_MONTH = null;   // "YYYY-MM-01" of the month on screen
 let CAL_DUTIES = (() => { try { return localStorage.getItem("cal-duties") !== "0"; } catch (e) { return true; } })();
-async function pageCalendar(el) {
-  if (!CAL_MONTH) CAL_MONTH = today().slice(0, 8) + "01";
-  const first = dateOf(CAL_MONTH);
-  const gridStart = addDays(CAL_MONTH, -((first.getDay() + 6) % 7));            // weeks start on Monday
+function calRange(month) {
+  const first = dateOf(month);
+  const gridStart = addDays(month, -((first.getDay() + 6) % 7));            // weeks start on Monday
   const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
   const weeks = Math.ceil((((first.getDay() + 6) % 7) + last.getDate()) / 7);
-  const gridEnd = addDays(gridStart, weeks * 7 - 1);
+  return { first, gridStart, gridEnd: addDays(gridStart, weeks * 7 - 1) };
+}
+async function pageCalendar(el) {
+  if (!CAL_MONTH) CAL_MONTH = today().slice(0, 8) + "01";
+  const { first, gridStart, gridEnd } = calRange(CAL_MONTH);
   const d = await api(`/api/calendar?from=${gridStart}&to=${gridEnd}`);
   const can = !!ME, signed = !!ME && !isTeacher();      // everyone signed in can add events (for themselves, their department, or the board if exco)
   const mine = e => e.owner_id === ME.id || isManager();
@@ -753,7 +766,7 @@ async function pageRosters(el) {
     html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(`${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
       return `<h3>${day}</h3>` + tbl(["Time", "Prefects"], Object.entries(slots).sort().map(([s, n]) => [esc(s), n.join("<br>")])); }).join("") || tbl([], []);
   } else html = tbl(["Week", "Morning duty IC"], d.ic.map(i => [esc(i.week), esc(i.prefect_name)]));
-  el.innerHTML = `<section><h1>Duty rosters</h1><div class="tabs">${tabs.map(([k, t]) => `<button data-t="${k}" class="${k === RO_TAB ? "on" : ""}">${t}</button>`).join("")}</div>${html}</section>`;
+  el.innerHTML = `<section class="rosters"><h1>Duty rosters</h1><div class="tabs">${tabs.map(([k, t]) => `<button data-t="${k}" class="${k === RO_TAB ? "on" : ""}">${t}</button>`).join("")}</div>${html}</section>`;
   $$("[data-t]").forEach(b => b.onclick = () => { RO_TAB = b.dataset.t; render(); });
   $("#wk") && ($("#wk").onchange = e => { RO_WEEK = +e.target.value; render(); });
 }

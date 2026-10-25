@@ -223,3 +223,34 @@ def test_working_committees_import_visibility_and_posting():
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", WC_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+CACHE_SCRIPT = r'''
+from starlette.testclient import TestClient
+from backend import cli, db
+from backend.app import app
+db.init()
+cli.create_user("a@x.sg", "Prefect A", "prefect", password="password-123456", quiet=True, dept="Communications")
+cli.create_user("e@x.sg", "Exco E", "exco", password="password-123456", quiet=True, dept="EXCO")
+H = {"Origin": "http://testserver"}
+def login(em):
+    c = TestClient(app, base_url="http://testserver"); assert c.post("/api/login", json={"email": em, "password": "password-123456"}, headers=H).status_code == 200; return c
+A, E = login("a@x.sg"), login("e@x.sg")
+url = "/api/calendar?from=2026-11-01&to=2026-11-30"
+first = A.get(url); second = A.get(url)
+assert first.headers.get("x-cache") is None and second.headers.get("x-cache") == "hit" and first.json() == second.json()
+assert E.get(url).headers.get("x-cache") is None                      # one person's answer is never served to another
+assert E.post("/api/events", json={"title": "board thing", "date": "2026-11-05", "scope": "board"}, headers=H).status_code == 200
+after = A.get(url)
+assert after.headers.get("x-cache") is None and [e["title"] for e in after.json()["events"]] == ["board thing"]   # a write clears it for everyone
+assert A.get("/api/admin/users").status_code == 403                    # cached or not, permissions still apply
+anon = TestClient(app, base_url="http://testserver"); assert anon.get(url).headers.get("x-cache") is None   # signed out: never from the cache
+print("ok")
+'''
+
+
+def test_read_cache_is_per_person_and_cleared_by_writes():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", CACHE_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

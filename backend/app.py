@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -1059,6 +1060,42 @@ async def delete_item(request: Request):
 
 # ---------------- app ----------------
 
+class ReadCache(BaseHTTPMiddleware):
+    """Keeps the answers to the read-only pages in memory for a short while, so moving between pages doesn't wait on the
+    database each time. Any write from anyone throws all of it away, so a page is never behind what was just saved;
+    the time limit only covers changes made from outside this process (the command line)."""
+    CACHEABLE = re.compile(r"^/api/(dashboard|calendar|students|classes|warnings$|rosters|admin/users$|admin/settings$|news$|bookings$|admin/outbox$)")
+    TTL, MAX = 45.0, 600
+    store: dict = {}
+    version = 0
+
+    async def dispatch(self, request, call_next):
+        path = request.url.path
+        if request.method not in ("GET", "HEAD"):
+            resp = await call_next(request)
+            if path.startswith("/api/"):
+                ReadCache.version += 1
+                ReadCache.store.clear()
+            return resp
+        uid = request.session.get("uid") if "session" in request.scope else None
+        if not uid or not self.CACHEABLE.match(path):
+            return await call_next(request)
+        key = (uid, path, request.url.query)
+        hit = ReadCache.store.get(key)
+        if hit and hit[0] == ReadCache.version and time.time() - hit[1] < self.TTL:
+            return Response(hit[2], status_code=200, media_type="application/json", headers={"X-Cache": "hit"})
+        ver = ReadCache.version
+        resp = await call_next(request)
+        if resp.status_code != 200 or "set-cookie" in resp.headers:
+            return resp
+        body = b"".join([chunk async for chunk in resp.body_iterator])
+        if ver == ReadCache.version:
+            if len(ReadCache.store) >= self.MAX:
+                ReadCache.store.clear()
+            ReadCache.store[key] = (ver, time.time(), body)
+        return Response(body, status_code=200, headers={k: v for k, v in resp.headers.items() if k.lower() != "content-length"}, media_type=resp.media_type)
+
+
 class SameOrigin(BaseHTTPMiddleware):
     """Reject cross-site writes (CSRF): POST/PATCH/DELETE must come from this site."""
     async def dispatch(self, request, call_next):
@@ -1223,12 +1260,31 @@ def _bootstrap_teacher():
 
 
 _bootstrap_teacher()
+async def _warm_connections(n: int):
+    """Each worker thread keeps its own database connection, and opening one over a distant link takes a second or two.
+    Open them all up front, in the background, so no page load pays for it."""
+    import threading
+    gate = threading.Barrier(n)
+
+    def one():
+        gate.wait(timeout=30)
+        with db.tx() as con:
+            con.execute("SELECT 1")
+    try:
+        await asyncio.gather(*[run_in_threadpool(one) for _ in range(n)])
+    except Exception as e:
+        log.info("connection warm-up skipped: %s", e)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_app):
     # few worker threads = few database connections, and a small host isn't swamped by a burst of page loads
     import anyio.to_thread
-    anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("PB_THREADS", "8"))
+    n = anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("PB_THREADS", "8"))
+    warm = asyncio.create_task(_warm_connections(n)) if db.IS_PG else None
     yield
+    if warm:
+        warm.cancel()
 
 
 app = Starlette(routes=routes, lifespan=lifespan, middleware=[
@@ -1236,4 +1292,5 @@ app = Starlette(routes=routes, lifespan=lifespan, middleware=[
     Middleware(SameOrigin),
     Middleware(SessionMiddleware, secret_key=config.SECRET_KEY, session_cookie="ripb_session",
                max_age=14 * 24 * 3600, same_site="lax", https_only=config.HTTPS),
+    Middleware(ReadCache),                # inside the session, so it knows who is asking
 ])

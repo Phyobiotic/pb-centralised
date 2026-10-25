@@ -377,7 +377,6 @@ fieldset.scope legend { padding: 0; margin-bottom: 4px; font-size: 13px; color: 
 .chip.on { background: var(--green); color: var(--on-green); border-color: transparent; }
 .chip.on .muted { color: inherit; opacity: .8; }
 .ucount { margin: 4px 0; }
-.tablewrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; }
 .utable { width: 100%; border-collapse: collapse; font-size: 14px; }
 .utable th, .utable td { padding: 7px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--rule); }
 .utable th { position: sticky; top: 0; background: var(--paper); white-space: nowrap; }
@@ -403,3 +402,15 @@ main > * { min-width: 0; }
 #app.busy { opacity: .55; transition: opacity .15s .12s; pointer-events: none; }
 .chk { flex-direction: row !important; align-items: center; gap: 6px !important; }
 .chk { flex-direction: row !important; align-items: center; gap: 6px !important; }
+
+/* tables of plain rows (rosters, admin): a bordered card with room around the text */
+.tablewrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; }
+.tablewrap th, .tablewrap td { padding: 9px 14px; }
+.tablewrap thead th { background: var(--fill); }
+.tablewrap tbody tr:last-child td { border-bottom: 0; }
+.tablewrap tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--fill) 45%, transparent); }
+.rosters .tablewrap { max-width: 760px; }
+.rosters .tablewrap th:first-child, .rosters .tablewrap td:first-child { width: 34%; white-space: nowrap; font-weight: 500; }
+.rosters h3 { margin: 22px 0 8px; font-size: 15px; }
+.rosters #wk-field { margin-bottom: 12px; }
+.rosters .tabs { margin-bottom: 16px; }
