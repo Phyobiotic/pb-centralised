@@ -8,6 +8,7 @@
   python -m backend.cli reset-password someone@ri.edu.sg
   python -m backend.cli push-models                     # send the trained character model to the hosted site (needs SUPABASE_* in .env)
   python -m backend.cli backup [folder]                 # a safe copy of the database (default data/backups)
+  python -m backend.cli set-admin someone@ri.edu.sg [--off]     (full teacher powers on top of their own role)
   python -m backend.cli set-role someone@ri.edu.sg exco [--name "Full Name"] [--class 3C] [--reg 23] [--dept EXCO] [--position "Spirits Head"]
 """
 import argparse
@@ -51,6 +52,7 @@ def main(argv=None):
     p = sub.add_parser("backup"); p.add_argument("folder", nargs="?")
     sub.add_parser("push-models")
     p = sub.add_parser("migrate"); p.add_argument("sqlite_file", nargs="?")
+    p = sub.add_parser("set-admin"); p.add_argument("email"); p.add_argument("--off", action="store_true")
     p = sub.add_parser("set-role"); p.add_argument("email"); p.add_argument("role", choices=auth.ROLES)
     p.add_argument("--name"); p.add_argument("--class", dest="cls"); p.add_argument("--reg", type=int); p.add_argument("--dept"); p.add_argument("--position")
     a = ap.parse_args(argv)
@@ -133,6 +135,10 @@ def main(argv=None):
         with db.tx() as con:
             n = con.execute("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE email = ?", (auth.hash_password(pw), a.email.lower())).rowcount
         print(f"temporary password: {pw}" if n else "no such user")
+    elif a.cmd == "set-admin":
+        with db.tx() as con:
+            n = con.execute("UPDATE users SET admin = ? WHERE email = ?", (0 if a.off else 1, a.email.lower())).rowcount
+        print((f"{a.email}: admin " + ("off" if a.off else "on")) if n else "no such user")
     elif a.cmd == "set-role":
         with db.tx() as con:
             n = con.execute("UPDATE users SET role = ? WHERE email = ?", (a.role, a.email.lower())).rowcount

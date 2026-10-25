@@ -77,7 +77,7 @@ def post_targets(u: dict | None) -> dict:
     """Where this person may post an event or an announcement: the whole board, and which departments."""
     if not u:
         return {"board": False, "depts": []}
-    if u["role"] == "teacher":                       # teachers aren't in a department: any of them, or everyone
+    if power(u) == "teacher":                        # teachers aren't in a department: any of them, or everyone
         return {"board": True, "depts": list(DEPTS)}
     if u["role"] == "exco":
         return {"board": True, "depts": list(branch_depts(u))}
@@ -88,7 +88,7 @@ def visible_depts(u: dict | None) -> list:
     """Departments whose posts this person can see."""
     if not u:
         return []
-    if u["role"] == "teacher":
+    if power(u) == "teacher":
         return list(DEPTS)
     return sorted({*([u["dept"]] if u.get("dept") else []), *(branch_depts(u) if u["role"] == "exco" else ())})
 
@@ -101,6 +101,12 @@ def forget_users():
     _USERS.clear()
 
 
+def power(u: dict) -> str:
+    """The role whose permissions apply: an admin (a flag any account can carry, e.g. a student prefect who runs the
+    site) has a teacher's powers while keeping their own role for the dashboard and what they do as a prefect."""
+    return "teacher" if u.get("admin") else u["role"]
+
+
 def current_user(request: Request) -> dict | None:
     uid = request.session.get("uid")
     if not uid:
@@ -110,12 +116,13 @@ def current_user(request: Request) -> dict | None:
         u = dict(hit[1])
     else:
         with db.tx() as con:
-            u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active FROM users WHERE id = ?", (uid,)))
+            u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active, admin FROM users WHERE id = ?", (uid,)))
         if u:
             _USERS[uid] = (time.time(), dict(u))
     if not u or not u["active"]:
         request.session.clear()
         return None
+    u["admin"] = bool(u.get("admin"))
     u["post_targets"] = post_targets(u)
     return u
 
@@ -128,7 +135,7 @@ def require(*roles):
             u = current_user(request)
             if not u:
                 return JSONResponse({"error": "Sign in first."}, status_code=401)
-            if roles and u["role"] not in roles:
+            if roles and u["role"] not in roles and not u.get("admin"):
                 return JSONResponse({"error": "Your account can't do this."}, status_code=403)
             request.state.user = u
             return await fn(request)

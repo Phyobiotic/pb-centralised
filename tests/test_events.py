@@ -127,3 +127,41 @@ def test_who_can_post_events_and_announcements():
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", POSTING_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+ADMIN_SCRIPT = r'''
+from starlette.testclient import TestClient
+from backend import auth, cli, db
+from backend.app import app
+db.init()
+for em, nm, role, dept in (("p@x.sg", "Phyo P", "prefect", "Communications"), ("q@x.sg", "Prefect Q", "prefect", "Raffles Rapport"),
+                           ("t@x.sg", "Teacher T", "teacher", None)):
+    cli.create_user(em, nm, role, password="password-123456", quiet=True, dept=dept)
+H = {"Origin": "http://testserver"}
+def login(em):
+    c = TestClient(app, base_url="http://testserver"); assert c.post("/api/login", json={"email": em, "password": "password-123456"}, headers=H).status_code == 200; return c
+P, Q, T = login("p@x.sg"), login("q@x.sg"), login("t@x.sg")
+assert P.get("/api/admin/users").status_code == 403                        # a plain prefect: no Admin
+assert P.get("/api/bookings?all=1").json()["bookings"] == []
+assert T.patch("/api/admin/users/" + [u for u in T.get("/api/admin/users").json()["users"] if u["email"] == "p@x.sg"][0]["id"], json={"admin": True}, headers=H).status_code == 200
+import time; auth.forget_users()
+me = P.get("/api/me").json()["user"]
+assert me["role"] == "prefect" and me["admin"] is True                      # still a prefect, with admin on top
+assert me["post_targets"]["board"] is True and len(me["post_targets"]["depts"]) == 7
+assert P.get("/api/admin/users").status_code == 200
+r = P.post("/api/admin/users", json={"email": "new@x.sg", "name": "New Teacher", "role": "teacher"}, headers=H); assert r.status_code == 200, r.text
+assert Q.patch("/api/admin/users/" + me["id"], json={"admin": False}, headers=H).status_code == 403   # a prefect can't edit admins
+assert P.patch("/api/admin/users/" + me["id"], json={"admin": False}, headers=H).status_code == 400   # nor remove their own
+n = Q.post("/api/news", json={"title": "q post", "body": "x", "scope": "dept", "dept": "Raffles Rapport"}, headers=H); assert n.status_code == 200, n.text
+nid = [x for x in P.get("/api/news").json()["news"] if x["title"] == "q post"][0]
+assert nid["can_delete"] is True                                            # an admin can delete anyone's post
+assert P.delete("/api/admin/news/" + nid["id"], headers=H).status_code == 200
+print("ok")
+'''
+
+
+def test_an_admin_keeps_their_role_and_gains_teacher_powers():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", ADMIN_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

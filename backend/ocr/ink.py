@@ -11,7 +11,11 @@ from .layout import SIGNATURE_BOX, TEMPLATE_DIR, TYPE_OPTIONS
 
 def ink_mask(gray: np.ndarray) -> np.ndarray:
     """1 where there is pen or print. Lighting is evened out first so shadows don't count as ink."""
-    bg = cv2.medianBlur(gray, 51)
+    if gray.shape[1] > 500:      # the lighting is smooth, so estimate it on a third-size copy: same result, far cheaper
+        small = cv2.resize(gray, (gray.shape[1] // 3, gray.shape[0] // 3), interpolation=cv2.INTER_AREA)
+        bg = cv2.resize(cv2.medianBlur(small, 17), (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
+    else:
+        bg = cv2.medianBlur(gray, 51)
     normed = cv2.divide(gray, bg, scale=255)
     return (normed < 170).astype(np.uint8)
 

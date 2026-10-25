@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   must_change_password INTEGER NOT NULL DEFAULT 1,
   active INTEGER NOT NULL DEFAULT 1,
+  admin INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS students (
@@ -382,6 +383,7 @@ def init():
             con.executescript(pg_schema())
             for col in ("owner_id TEXT", "dept TEXT", "scope TEXT NOT NULL DEFAULT 'board'"):      # a database made before announcements had an audience
                 con.execute(f"ALTER TABLE news ADD COLUMN IF NOT EXISTS {col}")
+            con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS admin INTEGER NOT NULL DEFAULT 0")
             for k, v in DEFAULT_SETTINGS.items():
                 con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT DO NOTHING", (k, v))
         return
@@ -391,7 +393,7 @@ def init():
     with tx() as con:
         con.executescript(SCHEMA)
         for table, col in (("ocr_lines", "fixed TEXT"), ("events", "end_date TEXT"), ("events", "time TEXT"), ("bookings", "reviewed_at TEXT"),
-                           ("users", "dept TEXT"), ("users", "position TEXT"), ("events", "owner_id TEXT"), ("events", "dept TEXT"),
+                           ("users", "dept TEXT"), ("users", "admin INTEGER NOT NULL DEFAULT 0"), ("users", "position TEXT"), ("events", "owner_id TEXT"), ("events", "dept TEXT"),
                            ("events", "scope TEXT NOT NULL DEFAULT 'board'"), ("news", "owner_id TEXT"), ("news", "dept TEXT"),
                            ("news", "scope TEXT NOT NULL DEFAULT 'board'")):
             try:   # databases made before these columns existed

@@ -360,7 +360,6 @@ table.grid { border-collapse: separate; border-spacing: 0; width: 100%; font-siz
 .g-pager button:disabled { opacity: 0.45; cursor: default; transform: none; }
 @media (max-width: 640px) { .grid-scroll { max-height: 70vh; } .grid-bar .g-csv { margin-left: 0; } }
 /* Tables of records get the whole width of the screen, like a spreadsheet */
-body:has(.records, .slips) .wrap { max-width: 1440px; }
 .dash-head + .actions { margin-top: -12px; }   /* the buttons belong with the greeting, not a separate block */
 
 /* who can see a calendar event */
@@ -368,3 +367,35 @@ body:has(.records, .slips) .wrap { max-width: 1440px; }
 fieldset.scope { border: 0; padding: 0; margin: 0; display: grid; gap: 6px; }
 fieldset.scope legend { padding: 0; margin-bottom: 4px; font-size: 13px; color: var(--muted); }
 .check.sub { margin-left: 26px; font-size: 13px; color: var(--muted); }
+
+/* logins table (Admin) */
+.ubar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.ubar input { flex: 1 1 220px; min-width: 0; }
+.ubar select { width: auto; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.chip { border-radius: 999px; padding: 4px 12px; font-size: 13px; }
+.chip.on { background: var(--green); color: var(--on-green); border-color: transparent; }
+.chip.on .muted { color: inherit; opacity: .8; }
+.ucount { margin: 4px 0; }
+.tablewrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; }
+.utable { width: 100%; border-collapse: collapse; font-size: 14px; }
+.utable th, .utable td { padding: 7px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--rule); }
+.utable th { position: sticky; top: 0; background: var(--paper); white-space: nowrap; }
+.utable .sort { all: unset; cursor: pointer; font-weight: 600; font-size: 13px; }
+.utable .sort.on { text-decoration: underline; }
+.utable .urow { cursor: pointer; }
+.utable .urow:hover, .utable .urow.open { background: var(--fill); }
+.utable .urow.off { opacity: .55; }
+.utable .uedit td { background: var(--green-tint); }
+.utable .uedit .row { gap: 12px; margin: 4px 0; align-items: end; }
+.utable .uedit label { font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
+.tag { font-size: 11px; border: 1px solid currentColor; border-radius: 4px; padding: 0 5px; opacity: .7; }
+.upager { margin-top: 10px; }
+.uadd { margin-top: 22px; }
+.uadd > summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
+@media (max-width: 640px) { .utable th:nth-child(5), .utable td:nth-child(5), .utable th:nth-child(2), .utable td:nth-child(2) { display: none; } }
+
+/* pages keep one width; wide tables scroll inside their own box instead of stretching the page */
+html { scrollbar-gutter: stable; }
+main > * { min-width: 0; }
+#app.busy { opacity: .55; transition: opacity .15s .12s; pointer-events: none; }

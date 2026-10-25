@@ -8,6 +8,7 @@ corrections are saved as training data (see dataset.py).
 from __future__ import annotations
 
 import base64
+import logging
 import re
 from dataclasses import dataclass, field
 
@@ -15,6 +16,8 @@ import cv2
 import numpy as np
 
 from ..config import MODEL_DIR
+
+log = logging.getLogger("pb.ocr")
 from . import align as A
 from . import chars as C
 from . import ink
@@ -217,9 +220,9 @@ def analyze(front: bytes, back: bytes | None, students, context: dict | None = N
     eng = engine()
     r.engine = (eng.name if eng.ok else "none") + ("+chars" if char_model.available else "")
     if not char_model.available:
-        r.warnings.append("The character model isn't trained yet, so reg no., class, date and time aren't read. Run: python -m backend.ocr.train")
+        log.info("the character model isn't trained yet; reg no., class, date and time come from the cloud reader only (python -m backend.ocr.train)")
     if not eng.ok:
-        r.warnings.append("Names, location and offence text aren't read automatically yet: install Tesseract or TrOCR (see README, \"Names and text\"). Reg no., class, date and time are read by the character model.")
+        log.info("no local text reader (Tesseract/TrOCR): names, location and offence come from the cloud reader only")
 
     fa = A.align(A.decode_image(front), "front")
     r.front_quality = round(fa.quality, 2)
@@ -257,8 +260,12 @@ def analyze(front: bytes, back: bytes | None, students, context: dict | None = N
     names = [s["name"] for s in students]
     # Offences and locations repeat from slip to slip, so past ones are preferred. Details are free text:
     # past details only tell the checker which words are real, never which to prefer.
-    speller_rep = spell.Speller(context.get("texts", ()), names, known=context.get("free_texts", ()))
-    speller_free = spell.Speller((), names, known=list(context.get("texts", ())) + list(context.get("free_texts", ())))
+    # Built only when a local text reader will use them: the word index is large and slow to build, and not needed
+    # when the cloud reader does the reading.
+    speller_rep = speller_free = None
+    if eng.ok:
+        speller_rep = spell.Speller(context.get("texts", ()), names, known=context.get("free_texts", ()))
+        speller_free = spell.Speller((), names, known=list(context.get("texts", ())) + list(context.get("free_texts", ())))
     known_offences = list(context.get("offences", ())) + spell.STARTER_OFFENCES
     r.offence_options = sorted({o.strip() for o in known_offences if o and o.strip()}, key=str.lower)
     probs = {}

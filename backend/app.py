@@ -24,6 +24,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
 from . import auth, config, db, importers, mailer, vwts
@@ -593,7 +594,7 @@ async def bookings_create(request: Request):
 
 
 def _booking_visible(u, b) -> bool:
-    return u["role"] == "teacher" or b["prefect_id"] == u["id"]
+    return auth.power(u) == "teacher" or b["prefect_id"] == u["id"]
 
 
 @require()
@@ -605,7 +606,7 @@ async def bookings_list(request: Request):
                  b.signature_present, b.go_date, b.created_at, b.reviewed_at, s.id AS student_id, s.name, s.class, s.reg
                  FROM bookings b JOIN students s ON s.id = b.student_id WHERE 1=1"""
         args = []
-        if u["role"] != "teacher":
+        if u["role"] != "teacher" and not (auth.power(u) == "teacher" and request.query_params.get("all") == "1"):   # an admin sees every slip on the Slips page, their own elsewhere
             sql += " AND b.prefect_id = ?"
             args.append(u["id"])
         if status in STATUSES:
@@ -622,7 +623,7 @@ async def booking_detail(request: Request):
         b = db.one(con.execute("""SELECT b.*, s.name, s.class, s.reg, s.student_no, r.name AS reviewer FROM bookings b
                                   JOIN students s ON s.id = b.student_id LEFT JOIN users r ON r.id = b.reviewed_by
                                   WHERE b.id = ?""", (request.path_params["bid"],)))
-        if b and u["role"] == "teacher" and b["status"] == "Submitted":   # a teacher opening it starts the review
+        if b and auth.power(u) == "teacher" and b["status"] == "Submitted":   # a teacher opening it starts the review
             con.execute("UPDATE bookings SET status = 'Under review', reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
                         (u["id"], db.now(), db.now(), b["id"]))
             b.update(status="Under review", reviewer=u["name"], reviewed_at=db.now())
@@ -630,7 +631,7 @@ async def booking_detail(request: Request):
         return err("Booking not found.", 404)
     b.pop("ocr_json", None)
     b["has_front"], b["has_back"] = bool(b.pop("front_path")), bool(b.pop("back_path"))
-    return JSONResponse({"booking": b, "can_process": u["role"] == "teacher"})
+    return JSONResponse({"booking": b, "can_process": auth.power(u) == "teacher"})
 
 
 @require()
@@ -740,7 +741,7 @@ async def import_roster(request: Request):
 @require(*MANAGERS)
 async def users_list(request: Request):
     with db.tx() as con:
-        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, dept, position, active FROM users ORDER BY role, name")), "depts": list(auth.DEPTS)})
+        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, dept, position, active, admin FROM users ORDER BY role, name")), "depts": list(auth.DEPTS)})
 
 
 @require(*MANAGERS)
@@ -753,7 +754,7 @@ async def users_create(request: Request):
         return err("Enter a valid email.")
     if not name or role not in auth.ROLES:
         return err("Name and role are required.")
-    if role == "teacher" and actor["role"] != "teacher":
+    if role == "teacher" and auth.power(actor) != "teacher":
         return err("Only a teacher can create teacher accounts.", 403)
     temp = secrets.token_urlsafe(9)
     try:
@@ -796,7 +797,7 @@ async def users_import(request: Request):
         email, name, role = (r.get("email") or "").strip().lower(), " ".join((r.get("name") or "").split()), (r.get("role") or "").strip().lower()
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or not name or role not in auth.ROLES:
             skipped.append({"email": email, "why": "needs a valid email, a name and a role"}); continue
-        if role == "teacher" and actor["role"] != "teacher":
+        if role == "teacher" and auth.power(actor) != "teacher":
             skipped.append({"email": email, "why": "only a teacher can create teachers"}); continue
         dept = (r.get("dept") or "").strip()
         reg = (r.get("reg") or "").strip()
@@ -816,14 +817,14 @@ async def users_update(request: Request):
         u = db.one(con.execute("SELECT * FROM users WHERE id = ?", (uid,)))
         if not u:
             return err("User not found.", 404)
-        if u["role"] == "teacher" and actor["role"] != "teacher":
+        if u["role"] == "teacher" and auth.power(actor) != "teacher":
             return err("Only a teacher can change teacher accounts.", 403)
         out = {"ok": True}
         if "role" in b:
             role = s(b["role"], 20)
             if role not in auth.ROLES:
                 return err("Unknown role.")
-            if role == "teacher" and actor["role"] != "teacher":
+            if role == "teacher" and auth.power(actor) != "teacher":
                 return err("Only a teacher can make someone a teacher.", 403)
             if uid == actor["id"] and role != actor["role"]:
                 n = con.execute("SELECT COUNT(*) FROM users WHERE role = ? AND active = 1", (actor["role"],)).fetchone()[0]
@@ -836,6 +837,13 @@ async def users_update(request: Request):
             con.execute("UPDATE users SET dept = ? WHERE id = ?", (dept if dept in auth.DEPTS else None, uid))
         if "position" in b:
             con.execute("UPDATE users SET position = ? WHERE id = ?", (s(b["position"], 60) or None, uid))
+        if "admin" in b:
+            if auth.power(actor) != "teacher":
+                return err("Only a teacher or an admin can make someone an admin.", 403)
+            if uid == actor["id"] and not b["admin"] and actor["role"] != "teacher":
+                return err("You can't remove your own admin access.")
+            auth.forget_users()
+            con.execute("UPDATE users SET admin = ? WHERE id = ?", (1 if b["admin"] else 0, uid))
         if "active" in b:
             if uid == actor["id"]:
                 return err("You can't deactivate your own account.")
@@ -943,7 +951,7 @@ async def news_list(request: Request):
     with db.tx() as con:
         items = _news_visible(con, u, 30)
     for n in items:
-        n["can_delete"] = u["role"] in MANAGERS or n.get("owner_id") == u["id"]
+        n["can_delete"] = auth.power(u) in MANAGERS or n.get("owner_id") == u["id"]
     return JSONResponse({"news": items})
 
 
@@ -980,7 +988,7 @@ async def event_delete(request: Request):
         ev = db.one(con.execute("SELECT owner_id FROM events WHERE id = ?", (request.path_params["id"],)))
         if not ev:
             return err("Not found.", 404)
-        if ev["owner_id"] != u["id"] and u["role"] not in MANAGERS:
+        if ev["owner_id"] != u["id"] and auth.power(u) not in MANAGERS:
             return err("You can only delete events you added.", 403)
         con.execute("DELETE FROM events WHERE id = ?", (request.path_params["id"],))
     return JSONResponse({"ok": True})
@@ -996,7 +1004,7 @@ async def delete_item(request: Request):
         row = db.one(con.execute(f"SELECT owner_id FROM {table} WHERE id = ?", (request.path_params["id"],)))
         if not row:
             return err("Not found.", 404)
-        if u["role"] not in MANAGERS and row["owner_id"] != u["id"]:
+        if auth.power(u) not in MANAGERS and row["owner_id"] != u["id"]:
             return err("You can only delete what you posted.", 403)
         con.execute(f"DELETE FROM {table} WHERE id = ?", (request.path_params["id"],))
     return JSONResponse({"ok": True})
@@ -1176,6 +1184,7 @@ async def lifespan(_app):
 
 
 app = Starlette(routes=routes, lifespan=lifespan, middleware=[
+    Middleware(GZipMiddleware, minimum_size=800),
     Middleware(SameOrigin),
     Middleware(SessionMiddleware, secret_key=config.SECRET_KEY, session_cookie="ripb_session",
                max_age=14 * 24 * 3600, same_site="lax", https_only=config.HTTPS),

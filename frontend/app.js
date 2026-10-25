@@ -32,14 +32,31 @@ const icon = k => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" s
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), 3000); }
 
 let RID = 0;   // counts page loads; a page that was slow to load is dropped if the prefect has already moved on
+// Pages revisited within a minute show instantly from here and refresh quietly behind the scenes; any write clears it.
+let CVER = 0; const CACHE = new Map(), CACHE_MS = 60000, NOCACHE = /^\/api\/(me|health|lines|warnings\/preview)|\.csv|\/photo\//;
 async function api(path, opts = {}) {
+  const get = !opts.method || opts.method === "GET";
+  if (get && !NOCACHE.test(path)) {
+    const hit = CACHE.get(path);
+    if (hit && Date.now() - hit.t < CACHE_MS) {
+      if (Date.now() - hit.t > 3000 && !hit.busy) { hit.busy = true; const v = CVER; fetchApi(path, opts).then(d => { if (v === CVER) CACHE.set(path, { t: Date.now(), d }); }, () => CACHE.delete(path)); }
+      return structuredClone(hit.d);
+    }
+    const d = await fetchApi(path, opts);
+    CACHE.set(path, { t: Date.now(), d });
+    return structuredClone(d);
+  }
+  if (!get) { CACHE.clear(); CVER++; }
+  return fetchApi(path, opts);
+}
+async function fetchApi(path, opts = {}) {
   const mine = RID;
   const o = { credentials: "same-origin", headers: {}, ...opts };
   if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers["Content-Type"] = "application/json"; delete o.json; }
   const r = await fetch(path, o);
   let data = {};
   try { data = await r.json(); } catch (e) { /* non-JSON */ }
-  if (r.status === 401 && ME) { ME = null; location.hash = "login"; }
+  if (r.status === 401 && ME) { ME = null; CACHE.clear(); CVER++; location.hash = "login"; }
   if (mine !== RID && (!o.method || o.method === "GET")) throw Object.assign(new Error("stale page"), { stale: true });
   if (!r.ok) throw new Error(data.error || `Something went wrong (${r.status}).`);
   return data;
@@ -48,9 +65,10 @@ async function api(path, opts = {}) {
 let ME = null;
 const isTeacher = () => ME?.role === "teacher";
 const isStandards = () => ME?.role === "standards";
-const isManager = () => ME && (ME.role === "teacher" || ME.role === "exco");
+const hasPower = () => ME && (ME.role === "teacher" || ME.admin);     // an admin has a teacher's powers on top of their own role
+const isManager = () => ME && (ME.role === "teacher" || ME.role === "exco" || ME.admin);
 const isPrefect = () => ME && ["prefect", "standards", "exco"].includes(ME.role);
-const seesAllWarnings = () => ME && ["standards", "exco", "teacher"].includes(ME.role);   // the full VWTS list
+const seesAllWarnings = () => ME && (["standards", "exco", "teacher"].includes(ME.role) || ME.admin);   // the full VWTS list
 const ROLE_INFO = [
   ["exco", "Exco", "Everything a prefect can do, plus the full VWTS list, Admin, and calendar events for the whole board."],
   ["standards", "Standards", "Everything a prefect can do, plus the full VWTS list, and the VWTS rule, phrases and name list in Admin."],
@@ -78,12 +96,12 @@ const PAGES = {
   student: { t: "Student", f: pageStudent, auth: true },
   rosters: { t: "Rosters", f: pageRosters, auth: true },
   admin: { t: "Admin", f: pageAdmin, auth: true, can: () => isManager() || isStandards() },
-  slips: { t: "Slips", f: pageSlips, auth: true, can: isTeacher },
+  slips: { t: "Slips", f: pageSlips, auth: true, can: hasPower },
 };
 function parseHash() { const [p, ...rest] = location.hash.replace(/^#/, "").split("/"); return { page: p || (ME ? "dash" : "login"), arg: rest.join("/") }; }
 function nav(cur) {
   const items = !ME ? [] : [
-    "dash", ...(isPrefect() ? ["book", "vwts"] : []), ...(isTeacher() ? ["slips"] : []), "records", "rosters", "calendar", ...(isManager() || isStandards() ? ["admin"] : []),
+    "dash", ...(isPrefect() ? ["book", "vwts"] : []), ...(hasPower() ? ["slips"] : []), "records", "rosters", "calendar", ...(isManager() || isStandards() ? ["admin"] : []),
   ];
   $("#nav").innerHTML = items.map(k => `<a href="#${k}" class="${k === cur ? "on" : ""}">${PAGES[k].t}</a>`).join("") +
     (ME ? `<a href="#" id="signout">Sign out</a>` : `<a href="#login" class="${cur === "login" ? "on" : ""}">Sign in</a>`);
@@ -99,9 +117,10 @@ async function render() {
   if (P.can && !P.can()) { $("#app").innerHTML = `<p>Your account can't open this page.</p>`; nav(page); return; }
   nav(page);
   document.title = `${P.t} · RIPB Hub`;
-  try { await P.f($("#app"), arg); }
+  const app = $("#app"); app.classList.add("busy");
+  try { await P.f(app, arg); }
   catch (e) { if (e.stale || my !== RID) return; $("#app").innerHTML = `<div class="note bad">${esc(e.message)}</div>`; }
-  if (my === RID) window.scrollTo(0, 0);
+  if (my === RID) { app.classList.remove("busy"); window.scrollTo(0, 0); }
 }
 window.addEventListener("hashchange", render);
 (async () => { try { ME = (await api("/api/me")).user; } catch (e) { ME = null; } render(); })();
@@ -662,7 +681,7 @@ function slipTrack(b) {
 }
 async function pageBooking(el, id) {
   const { booking: b, can_process } = await api("/api/bookings/" + id);
-  const back = isTeacher() ? `<a href="#slips" class="small">← Slips</a>` : `<a href="#records" class="small">← Records</a>`;
+  const back = hasPower() ? `<a href="#slips" class="small">← Slips</a>` : `<a href="#records" class="small">← Records</a>`;
   el.innerHTML = `
   <section>${back}<div class="row between"><h1>${who(b)}</h1>${bst(b.status)}</div><p class="muted">${b.source === "vwts" ? "Booking from VWTS" : "Booking slip"} · ${fmtD(b.date)}</p></section>
   ${slipTrack(b)}
@@ -689,7 +708,7 @@ async function pageBooking(el, id) {
 /* ---------------- slips (teachers) ---------------- */
 let SL_TAB = "open";
 async function pageSlips(el) {
-  const all = (await api("/api/bookings")).bookings;
+  const all = (await api("/api/bookings?all=1")).bookings;
   const tabs = [["open", "To review", r => ["Submitted", "Under review"].includes(r.status)], ["Awaiting slip", "Awaiting slip"], ["Processed", "Processed"], ["Rejected", "Rejected"], ["all", "All", () => true]]
     .map(([k, t, f]) => [k, t, f || (r => r.status === k)]);
   const [, , filt] = tabs.find(t => t[0] === SL_TAB) || tabs[0];
@@ -741,6 +760,7 @@ async function pageRosters(el) {
 
 /* ---------------- admin ---------------- */
 let AD_TAB = "settings";
+let UQ = { q: "", role: "", dept: "", st: "active", sort: "name", dir: 1, page: 0, open: null, adding: false };   // the logins table: filters, sort, page
 async function pageAdmin(el) {
   const std = !isManager();      // standards: the VWTS side of Admin only
   const tabs = std ? [["settings", "VWTS settings"], ["data", "Name list"]]
@@ -786,20 +806,58 @@ async function pageAdmin(el) {
   }
   if (AD_TAB === "users") {
     const d = await api("/api/admin/users");
-    const roles = ROLE_INFO.filter(([r]) => r !== "teacher" || isTeacher() || d.users.some(u => u.role === "teacher"));
-    const opts = u => roles.filter(([r]) => isTeacher() || r !== "teacher" || u.role === "teacher").map(([r, n]) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${n}</option>`).join("");
+    const roles = ROLE_INFO.filter(([r]) => r !== "teacher" || hasPower() || d.users.some(u => u.role === "teacher"));
     const dopts = u => `<option value="">No department</option>` + d.depts.map(x => `<option ${x === u.dept ? "selected" : ""}>${esc(x)}</option>`).join("");
-    const row = u => `<div><span>${esc(u.name)}${u.class ? ` <span class="small muted">${esc(u.class)}</span>` : ""}${u.position ? ` <span class="small muted">· ${esc(u.position)}</span>` : ""}${u.active ? "" : ` <span class="small muted">· deactivated</span>`}<br><span class="small muted">${esc(u.email)}</span></span><span class="row small"><select class="role" data-role="${u.id}" aria-label="Role for ${esc(u.name)}">${opts(u)}</select><select class="role" data-dept="${u.id}" aria-label="Department for ${esc(u.name)}">${dopts(u)}</select><button class="link" data-reset="${u.id}">Reset password</button>${u.id !== ME.id ? `<button class="link ${u.active ? "danger" : ""}" data-act="${u.id}" data-on="${u.active ? 0 : 1}">${u.active ? "Deactivate" : "Reactivate"}</button>` : ""}</span></div>`;
-    ab.innerHTML = `<div class="cols roles"><div class="stack">${roles.map(([r, n, info]) => { const us = d.users.filter(u => u.role === r);
-        return `<section><div class="row between"><h2>${n} <span class="muted count">${us.length}</span></h2></div><p class="small muted">${info}</p>${us.length ? `<div class="list">${us.map(row).join("")}</div>` : `<p class="small muted">No ${n.toLowerCase()} logins yet.</p>`}</section>`; }).join("")}</div>
-      <form id="uf" class="form"><div class="full"><h2>Add a login</h2></div><label class="full">Email<input id="u-e" type="email" required></label><label class="full">Full name (as on the roster)<input id="u-n" required></label>
-      <label>Role<select id="u-r">${roles.filter(([r]) => isTeacher() || r !== "teacher").map(([r, n]) => `<option value="${r}" ${r === "prefect" ? "selected" : ""}>${n}</option>`).join("")}</select></label><label class="u-cr">Class<input id="u-c"></label><label class="u-cr">Reg no.<input id="u-g" inputmode="numeric"></label>
+    ab.innerHTML = `<div class="ubar"><input id="uq" type="search" placeholder="Search name, email or class" aria-label="Search logins" value="${esc(UQ.q)}">
+        <select id="ud" aria-label="Department"><option value="">All departments</option><option value="-">No department</option>${d.depts.map(x => `<option ${x === UQ.dept ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
+        <select id="us" aria-label="Status"><option value="active" ${UQ.st === "active" ? "selected" : ""}>Active</option><option value="off" ${UQ.st === "off" ? "selected" : ""}>Deactivated</option><option value="" ${UQ.st === "" ? "selected" : ""}>Everyone</option></select></div>
+      <div class="chips" id="uc"></div><div id="ut"></div>
+      <details class="uadd" ${UQ.adding ? "open" : ""}><summary>Add logins</summary><form id="uf" class="form"><div class="full"><h2>Add a login</h2></div><label class="full">Email<input id="u-e" type="email" required></label><label class="full">Full name (as on the roster)<input id="u-n" required></label>
+      <label>Role<select id="u-r">${roles.filter(([r]) => hasPower() || r !== "teacher").map(([r, n]) => `<option value="${r}" ${r === "prefect" ? "selected" : ""}>${n}</option>`).join("")}</select></label><label class="u-cr">Class<input id="u-c"></label><label class="u-cr">Reg no.<input id="u-g" inputmode="numeric"></label>
       <label>Department<select id="u-d">${dopts({})}</select></label><label>Position<input id="u-p" placeholder="Chair, Secretary…"></label>
       <div class="full" id="ures"></div><div class="full"><button class="primary">Add login</button></div>
-      <div class="full"><h2>Add many at once</h2><p class="small muted">A CSV with the columns <span class="mono">email,name,role</span> and, if you like, <span class="mono">class,reg,dept,position</span>. People who already have a login are skipped.</p><input type="file" id="ui" accept=".csv"><div id="uir"></div></div></form></div>`;
+      <div class="full"><h2>Add many at once</h2><p class="small muted">A CSV with the columns <span class="mono">email,name,role</span> and, if you like, <span class="mono">class,reg,dept,position</span>. People who already have a login are skipped.</p><input type="file" id="ui" accept=".csv"><div id="uir"></div></div></form></details>`;
+    const showPw = (where, pw) => { where.innerHTML = `<div class="note ok">Temporary password: <b class="mono">${esc(pw)}</b><br><span class="small">Shown only once. Hand it over privately; they must change it at first sign-in.</span></div>`; };
+    const fits = u => (!UQ.role || u.role === UQ.role) && (!UQ.dept || (UQ.dept === "-" ? !u.dept : u.dept === UQ.dept)) && (UQ.st === "" || (UQ.st === "active") === !!u.active)
+      && (!UQ.q || [u.name, u.email, u.class, u.position].some(x => (x || "").toLowerCase().includes(UQ.q.toLowerCase())));
+    const patchUser = async (id, json, say) => { await api("/api/admin/users/" + id, { method: "PATCH", json }); if (say) toast(say); if (id === ME.id) ME = (await api("/api/me")).user; };
+    const SORTS = { name: u => u.name, cls: u => (u.class || "~") + String(u.reg || 0).padStart(3, "0"), role: u => u.role, dept: u => u.dept || "~", pos: u => u.position || "~", st: u => (u.active ? 0 : 1) };
+    const drawTable = () => {
+      const base = d.users.filter(u => (UQ.st === "" || (UQ.st === "active") === !!u.active) && (!UQ.dept || (UQ.dept === "-" ? !u.dept : u.dept === UQ.dept)) && (!UQ.q || [u.name, u.email, u.class, u.position].some(x => (x || "").toLowerCase().includes(UQ.q.toLowerCase()))));
+      $("#uc").innerHTML = [["", "All", base.length], ...ROLE_INFO.filter(([r]) => r !== "teacher" || base.some(u => u.role === "teacher")).map(([r, n]) => [r, n, base.filter(u => u.role === r).length])]
+        .map(([r, n, c]) => `<button type="button" class="chip ${UQ.role === r ? "on" : ""}" data-r="${r}">${esc(n)} <span class="muted">${c}</span></button>`).join("");
+      const rows = d.users.filter(fits).sort((a, b) => { const x = SORTS[UQ.sort](a), y = SORTS[UQ.sort](b); return (x < y ? -1 : x > y ? 1 : a.name.localeCompare(b.name)) * UQ.dir; });
+      const PER = 25, pages = Math.max(1, Math.ceil(rows.length / PER)); UQ.page = Math.min(UQ.page, pages - 1);
+      const th = (k, t) => `<th><button type="button" class="sort ${UQ.sort === k ? "on" : ""}" data-sort="${k}">${t}${UQ.sort === k ? (UQ.dir > 0 ? " ▲" : " ▼") : ""}</button></th>`;
+      const roleOpts = u => ROLE_INFO.filter(([r]) => hasPower() || r !== "teacher" || u.role === "teacher").map(([r, n]) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${n}</option>`).join("");
+      const deptOpts = u => `<option value="">No department</option>` + d.depts.map(x => `<option ${x === u.dept ? "selected" : ""}>${esc(x)}</option>`).join("");
+      const line = u => `<tr class="urow ${UQ.open === u.id ? "open" : ""} ${u.active ? "" : "off"}" data-u="${u.id}" tabindex="0"><td><b>${esc(u.name)}</b>${u.admin ? ` <span class="tag">admin</span>` : ""}<br><span class="small muted">${esc(u.email)}</span></td><td>${esc(u.class || "")}${u.reg ? ` <span class="small muted">${u.reg}</span>` : ""}</td><td>${esc(roleName(u.role))}</td><td>${esc(u.dept || "")}</td><td>${esc(u.position || "")}</td><td>${u.active ? "" : `<span class="small muted">Deactivated</span>`}</td></tr>`
+        + (UQ.open === u.id ? `<tr class="uedit"><td colspan="6"><div class="row wrap"><label>Role<select data-f="role">${roleOpts(u)}</select></label><label>Department<select data-f="dept">${deptOpts(u)}</select></label><label>Position<input data-f="position" value="${esc(u.position || "")}" maxlength="60"></label></div>
+          <div class="row wrap small">${hasPower() && u.role !== "teacher" ? `<button type="button" class="link" data-adm="${u.admin ? 0 : 1}">${u.admin ? "Remove admin" : "Make admin"}</button>` : ""}<button type="button" class="link" data-reset="1">Reset password</button>${u.id !== ME.id ? `<button type="button" class="link ${u.active ? "danger" : ""}" data-act="${u.active ? 0 : 1}">${u.active ? "Deactivate" : "Reactivate"}</button>` : ""}<span id="upw"></span></div></td></tr>` : "");
+      $("#ut").innerHTML = `<div class="small muted ucount">${rows.length} of ${d.users.length} logins</div><div class="tablewrap"><table class="utable"><thead><tr>${th("name", "Name")}${th("cls", "Class")}${th("role", "Role")}${th("dept", "Department")}${th("pos", "Position")}${th("st", "Status")}</tr></thead><tbody>${rows.slice(UQ.page * PER, UQ.page * PER + PER).map(line).join("") || `<tr><td colspan="6" class="muted">Nobody matches.</td></tr>`}</tbody></table></div>
+        ${pages > 1 ? `<div class="row between upager"><button type="button" data-pg="-1" ${UQ.page ? "" : "disabled"}>← Previous</button><span class="small muted">Page ${UQ.page + 1} of ${pages}</span><button type="button" data-pg="1" ${UQ.page < pages - 1 ? "" : "disabled"}>Next →</button></div>` : ""}`;
+      $$("#uc [data-r]").forEach(b => b.onclick = () => { UQ.role = b.dataset.r; UQ.page = 0; drawTable(); });
+      $$("#ut [data-sort]").forEach(b => b.onclick = () => { UQ.dir = UQ.sort === b.dataset.sort ? -UQ.dir : 1; UQ.sort = b.dataset.sort; drawTable(); });
+      $$("#ut [data-pg]").forEach(b => b.onclick = () => { UQ.page += +b.dataset.pg; drawTable(); });
+      const toggle = tr => { UQ.open = UQ.open === tr.dataset.u ? null : tr.dataset.u; drawTable(); };
+      $$("#ut .urow").forEach(tr => { tr.onclick = () => toggle(tr); tr.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(tr); } }; });
+      const u = d.users.find(x => x.id === UQ.open); if (!u) return;
+      const row = $("#ut .uedit");
+      $$("[data-f]", row).forEach(el => el.onchange = async () => {
+        const f = el.dataset.f, v = el.value;
+        try { await patchUser(u.id, { [f]: v }, f === "role" ? "Role changed" : f === "dept" ? "Department changed" : "Saved"); u[f] = v || null; drawTable(); }
+        catch (err) { toast(err.message); drawTable(); }
+      });
+      $("[data-adm]", row) && ($("[data-adm]", row).onclick = async e => { try { const on = e.target.dataset.adm === "1"; await patchUser(u.id, { admin: on }, on ? "Now an admin" : "Admin removed"); u.admin = on; drawTable(); } catch (err) { toast(err.message); } });
+      $("[data-act]", row) && ($("[data-act]", row).onclick = async e => { try { const on = e.target.dataset.act === "1"; await patchUser(u.id, { active: on }); u.active = on ? 1 : 0; drawTable(); } catch (err) { toast(err.message); } });
+      $("[data-reset]", row).onclick = async () => { try { const r = await api("/api/admin/users/" + u.id, { method: "PATCH", json: { reset_password: true } }); showPw($("#upw"), r.temporary_password); } catch (err) { toast(err.message); } };
+    };
+    $("#uq").oninput = e => { UQ.q = e.target.value; UQ.page = 0; drawTable(); };
+    $("#ud").onchange = e => { UQ.dept = e.target.value; UQ.page = 0; drawTable(); };
+    $("#us").onchange = e => { UQ.st = e.target.value; UQ.page = 0; drawTable(); };
+    drawTable();
     const crToggle = () => $$(".u-cr", ab).forEach(l => { l.hidden = $("#u-r").value === "teacher"; });
     $("#u-r").onchange = crToggle; crToggle();
-    const showPw = (where, pw) => { where.innerHTML = `<div class="note ok">Temporary password: <span class="mono">${esc(pw)}</span><br><span class="small">Give it to them privately. They choose their own when they first sign in.</span></div>`; };
     $("#uf").onsubmit = async e => { e.preventDefault(); try { const r = await api("/api/admin/users", { method: "POST", json: { email: $("#u-e").value, name: $("#u-n").value, role: $("#u-r").value, class: $("#u-c").value, reg: $("#u-g").value, dept: $("#u-d").value, position: $("#u-p").value } }); showPw($("#ures"), r.temporary_password); $("#uf").reset(); } catch (err) { $("#ures").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; } };
     $("#ui").onchange = async e => {
       const f = e.target.files[0]; if (!f) return;
@@ -813,13 +871,6 @@ async function pageAdmin(el) {
       } catch (err) { $("#uir").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; }
       e.target.value = "";
     };
-    $$("[data-reset]").forEach(b => b.onclick = async () => { try { const r = await api("/api/admin/users/" + b.dataset.reset, { method: "PATCH", json: { reset_password: true } }); showPw($("#ures"), r.temporary_password); } catch (err) { toast(err.message); } });
-    $$("[data-role]").forEach(sel => sel.onchange = async () => {
-      try { await api("/api/admin/users/" + sel.dataset.role, { method: "PATCH", json: { role: sel.value } }); toast("Role changed"); if (sel.dataset.role === ME.id) { ME = (await api("/api/me")).user; } render(); }
-      catch (err) { toast(err.message); render(); }
-    });
-    $$("[data-dept]").forEach(sel => sel.onchange = async () => { try { await api("/api/admin/users/" + sel.dataset.dept, { method: "PATCH", json: { dept: sel.value } }); toast("Department changed"); } catch (err) { toast(err.message); render(); } });
-    $$("[data-act]").forEach(b => b.onclick = async () => { try { await api("/api/admin/users/" + b.dataset.act, { method: "PATCH", json: { active: b.dataset.on === "1" } }); render(); } catch (err) { toast(err.message); } });
   }
   if (AD_TAB === "content") {
     const d = await api("/api/news");

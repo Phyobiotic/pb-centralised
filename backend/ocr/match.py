@@ -67,7 +67,7 @@ def rank_students(students, name_text: str = "", class_probs=None, reg_probs=Non
             parts["reg"] = 1.0 if re.sub(r"\D", "", reg_text) == reg else 0.0
         else:
             parts["reg"] = None
-        weights = {"name": 0.5, "class": 0.3, "reg": 0.2}
+        weights = {"name": 0.6, "class": 0.25, "reg": 0.15}      # a name is read more reliably than an index number
         num = sum(weights[k] * v for k, v in parts.items() if v is not None)
         den = sum(weights[k] for k, v in parts.items() if v is not None)
         if den == 0:

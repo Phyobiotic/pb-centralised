@@ -5,6 +5,7 @@ services:
     name: ripb-hub
     runtime: docker
     plan: free
+    region: singapore       # next to the Supabase database (Sydney): far fewer seconds per page
     healthCheckPath: /api/health
     envVars:
       - key: PB_DATABASE_URL
