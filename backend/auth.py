@@ -73,15 +73,37 @@ def branch_depts(u: dict) -> tuple:
     return next((d for key, d in BRANCHES.items() if key in pos), ())
 
 
+_WCS: dict = {"t": 0.0, "names": []}
+
+
+def wc_names() -> list:
+    """Every working committee (kept for a short while, since it is asked for on every request by exco and teachers)."""
+    if time.time() - _WCS["t"] > USER_TTL:
+        with db.tx() as con:
+            _WCS["names"] = [r["name"] for r in con.execute("SELECT name FROM working_committees ORDER BY name")]
+        _WCS["t"] = time.time()
+    return list(_WCS["names"])
+
+
 def post_targets(u: dict | None) -> dict:
-    """Where this person may post an event or an announcement: the whole board, and which departments."""
+    """Where this person may post an event or an announcement: the whole board, which departments, and which working committees.
+    A working committee's head posts to their own; exco and teachers to any."""
     if not u:
-        return {"board": False, "depts": []}
+        return {"board": False, "depts": [], "wcs": []}
     if power(u) == "teacher":                        # teachers aren't in a department: any of them, or everyone
-        return {"board": True, "depts": list(DEPTS)}
+        return {"board": True, "depts": list(DEPTS), "wcs": wc_names()}
     if u["role"] == "exco":
-        return {"board": True, "depts": list(branch_depts(u))}
-    return {"board": False, "depts": [u["dept"]] if u.get("dept") else []}
+        return {"board": True, "depts": list(branch_depts(u)), "wcs": wc_names()}
+    return {"board": False, "depts": [u["dept"]] if u.get("dept") else [], "wcs": [u["wc"]] if u.get("wc") and u.get("wc_head") else []}
+
+
+def visible_wcs(u: dict | None) -> list:
+    """Working committees whose posts this person can see: their own, or all of them for exco and teachers."""
+    if not u:
+        return []
+    if power(u) == "teacher" or u["role"] == "exco":
+        return wc_names()
+    return [u["wc"]] if u.get("wc") else []
 
 
 def visible_depts(u: dict | None) -> list:
@@ -99,6 +121,7 @@ USER_TTL = 30.0
 
 def forget_users():
     _USERS.clear()
+    _WCS["t"] = 0.0
 
 
 def power(u: dict) -> str:
@@ -116,7 +139,7 @@ def current_user(request: Request) -> dict | None:
         u = dict(hit[1])
     else:
         with db.tx() as con:
-            u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active, admin FROM users WHERE id = ?", (uid,)))
+            u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active, admin, wc, wc_head FROM users WHERE id = ?", (uid,)))
         if u:
             _USERS[uid] = (time.time(), dict(u))
     if not u or not u["active"]:

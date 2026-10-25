@@ -30,7 +30,7 @@
 html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--paper); color: var(--fg); font: 15px/1.5 var(--font); font-variant-numeric: tabular-nums;
   -webkit-tap-highlight-color: transparent; }
-.wrap { max-width: 1040px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+.wrap { max-width: 1240px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
 a { color: var(--green); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 a:hover { text-decoration-thickness: 2px; }
 h1 { font-size: 28px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 4px; text-wrap: balance; }
@@ -391,11 +391,15 @@ fieldset.scope legend { padding: 0; margin-bottom: 4px; font-size: 13px; color: 
 .utable .uedit label { font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
 .tag { font-size: 11px; border: 1px solid currentColor; border-radius: 4px; padding: 0 5px; opacity: .7; }
 .upager { margin-top: 10px; }
-.uadd { margin-top: 22px; }
-.uadd > summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
+.ulayout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 30px; align-items: start; }
+.uside { position: sticky; top: 16px; border: 1px solid var(--rule); border-radius: 8px; padding: 16px; }
+.uside .form { grid-template-columns: 1fr; }
+@media (max-width: 900px) { .ulayout { grid-template-columns: minmax(0, 1fr); } .uside { position: static; order: 2; } }
 @media (max-width: 640px) { .utable th:nth-child(5), .utable td:nth-child(5), .utable th:nth-child(2), .utable td:nth-child(2) { display: none; } }
 
 /* pages keep one width; wide tables scroll inside their own box instead of stretching the page */
 html { scrollbar-gutter: stable; }
 main > * { min-width: 0; }
 #app.busy { opacity: .55; transition: opacity .15s .12s; pointer-events: none; }
+.chk { flex-direction: row !important; align-items: center; gap: 6px !important; }
+.chk { flex-direction: row !important; align-items: center; gap: 6px !important; }

@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS users (
   must_change_password INTEGER NOT NULL DEFAULT 1,
   active INTEGER NOT NULL DEFAULT 1,
   admin INTEGER NOT NULL DEFAULT 0,
+  wc TEXT, wc_head INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS students (
@@ -105,6 +106,8 @@ CREATE TABLE IF NOT EXISTS outbox (
   subject TEXT NOT NULL, body TEXT NOT NULL, kind TEXT, sent INTEGER NOT NULL DEFAULT 0, error TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+-- working committees (events like Orientation or Elections) that prefects join on top of their standing department
+CREATE TABLE IF NOT EXISTS working_committees (name TEXT PRIMARY KEY, head TEXT);
 """
 
 DEFAULT_SETTINGS = {
@@ -384,6 +387,8 @@ def init():
             for col in ("owner_id TEXT", "dept TEXT", "scope TEXT NOT NULL DEFAULT 'board'"):      # a database made before announcements had an audience
                 con.execute(f"ALTER TABLE news ADD COLUMN IF NOT EXISTS {col}")
             con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS admin INTEGER NOT NULL DEFAULT 0")
+            con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wc TEXT")
+            con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wc_head INTEGER NOT NULL DEFAULT 0")
             for k, v in DEFAULT_SETTINGS.items():
                 con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT DO NOTHING", (k, v))
         return
@@ -393,7 +398,7 @@ def init():
     with tx() as con:
         con.executescript(SCHEMA)
         for table, col in (("ocr_lines", "fixed TEXT"), ("events", "end_date TEXT"), ("events", "time TEXT"), ("bookings", "reviewed_at TEXT"),
-                           ("users", "dept TEXT"), ("users", "admin INTEGER NOT NULL DEFAULT 0"), ("users", "position TEXT"), ("events", "owner_id TEXT"), ("events", "dept TEXT"),
+                           ("users", "dept TEXT"), ("users", "admin INTEGER NOT NULL DEFAULT 0"), ("users", "wc TEXT"), ("users", "wc_head INTEGER NOT NULL DEFAULT 0"), ("users", "position TEXT"), ("events", "owner_id TEXT"), ("events", "dept TEXT"),
                            ("events", "scope TEXT NOT NULL DEFAULT 'board'"), ("news", "owner_id TEXT"), ("news", "dept TEXT"),
                            ("news", "scope TEXT NOT NULL DEFAULT 'board'")):
             try:   # databases made before these columns existed

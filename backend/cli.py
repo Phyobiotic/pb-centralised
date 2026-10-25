@@ -52,6 +52,7 @@ def main(argv=None):
     p = sub.add_parser("backup"); p.add_argument("folder", nargs="?")
     sub.add_parser("push-models")
     p = sub.add_parser("migrate"); p.add_argument("sqlite_file", nargs="?")
+    p = sub.add_parser("import-wc"); p.add_argument("file")
     p = sub.add_parser("set-admin"); p.add_argument("email"); p.add_argument("--off", action="store_true")
     p = sub.add_parser("set-role"); p.add_argument("email"); p.add_argument("role", choices=auth.ROLES)
     p.add_argument("--name"); p.add_argument("--class", dest="cls"); p.add_argument("--reg", type=int); p.add_argument("--dept"); p.add_argument("--position")
@@ -135,6 +136,18 @@ def main(argv=None):
         with db.tx() as con:
             n = con.execute("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE email = ?", (auth.hash_password(pw), a.email.lower())).rowcount
         print(f"temporary password: {pw}" if n else "no such user")
+    elif a.cmd == "import-wc":
+        from . import wc
+        with open(a.file, "rb") as fh:
+            committees = wc.parse(fh.read(), a.file)
+        with db.tx() as con:
+            rep = wc.apply(con, committees)
+        for c in rep["committees"]:
+            print(f"{c['name']} (head: {c['head'] or '?'}): {c['members']} of {c['of']} matched")
+        for x in rep["unmatched"]:
+            print(f"  no login found for {x['name']} ({x['committee']})")
+        for x in rep["heads_unclear"]:
+            print(f"  couldn't tell who {x['head']} is ({x['committee']}): set the head in Admin")
     elif a.cmd == "set-admin":
         with db.tx() as con:
             n = con.execute("UPDATE users SET admin = ? WHERE email = ?", (0 if a.off else 1, a.email.lower())).rowcount

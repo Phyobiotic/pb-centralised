@@ -89,11 +89,11 @@ def login(em):
 T, SG, HP, SP, OU, CU, A, R, N = (login(p[0]) for p in people)
 tg = lambda c: c.get("/api/me").json()["user"]["post_targets"]
 assert tg(T)["board"] and len(tg(T)["depts"]) == 7                                   # teacher: anywhere
-assert tg(SG) == {"board": True, "depts": []} and tg(HP) == {"board": True, "depts": []}   # secgen, HP/DHP: whole board only
+assert tg(SG) == {"board": True, "depts": [], "wcs": []} and tg(HP) == {"board": True, "depts": [], "wcs": []}   # secgen, HP/DHP: whole board only
 assert tg(SP)["depts"] == ["Raffles Rapport", "CCAs and Houses"] and tg(SP)["board"]
 assert tg(OU)["depts"] == ["Communications", "Social and Relations"]
 assert tg(CU)["depts"] == ["Community Development", "Student Standards"]
-assert tg(A) == {"board": False, "depts": ["Communications"]} and tg(N) == {"board": False, "depts": []}
+assert tg(A) == {"board": False, "depts": ["Communications"], "wcs": []} and tg(N) == {"board": False, "depts": [], "wcs": []}
 ev = lambda c, t, sc, dept="": c.post("/api/events", json={"title": t, "date": "2026-11-05", "scope": sc, "dept": dept}, headers=H).status_code
 assert ev(T, "t-comms", "dept", "Communications") == 200 and ev(T, "t-board", "board") == 200
 assert ev(SG, "sg-dept", "dept", "Communications") == 403 and ev(SG, "sg-board", "board") == 200
@@ -164,4 +164,62 @@ def test_an_admin_keeps_their_role_and_gains_teacher_powers():
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", ADMIN_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+WC_SCRIPT = r'''
+import io, openpyxl
+from starlette.testclient import TestClient
+from backend import auth, cli, db
+from backend.app import app
+db.init()
+people = [("a@x.sg", "Cheang Noel"), ("b@x.sg", "Kwong Yi Ern Daniel"), ("c@x.sg", "ARFAN MOHAMED HYDER BOUNAPARTE"), ("d@x.sg", "Ivfan Tan Wei"),
+          ("e@x.sg", "Sim Zhe Xi Jarod"), ("f@x.sg", "Gabriel Teoh Hong Jie")]
+for em, nm in people:
+    cli.create_user(em, nm, "prefect", password="password-123456", quiet=True, dept="Communications")
+cli.create_user("t@x.sg", "Teacher T", "teacher", password="password-123456", quiet=True)
+H = {"Origin": "http://testserver"}
+def login(em):
+    c = TestClient(app, base_url="http://testserver"); assert c.post("/api/login", json={"email": em, "password": "password-123456"}, headers=H).status_code == 200; return c
+wb = openpyxl.Workbook(); wb.active.title = "Summary & Overview"
+ws = wb.create_sheet("2027 Orientation"); ws.append(["WC Allocation: 2027 Orientation (Ivfan)"]); ws.append([]); ws.append(["S/N", "Member Name", "Pref"])
+for i, n in enumerate(["Cheang Noel", "Kwong Yi Ern Daniel", "Sim Zhe Xi, Jarod", "Nobody Atall"], 1): ws.append([i, n, "1st Choice"])
+ws = wb.create_sheet("2027 Prefects' Camp"); ws.append(["WC Allocation: 2027 Prefects' Camp (Vedant)"]); ws.append([]); ws.append(["S/N", "Member Name", "Pref"])
+ws.append([1, "Arfan Mohamed Hyder Bonaparte", "2nd Choice"])
+buf = io.BytesIO(); wb.save(buf)
+T, A, C, D, F = login("t@x.sg"), login("a@x.sg"), login("c@x.sg"), login("d@x.sg"), login("f@x.sg")
+r = T.post("/api/admin/wc", files={"file": ("wc.xlsx", buf.getvalue())}, headers=H); assert r.status_code == 200, r.text
+rep = r.json(); got = {c["name"]: c["members"] for c in rep["committees"]}
+assert got == {"2027 Orientation": 3, "2027 Prefects' Camp": 1}, rep           # the misspelt and comma'd names matched
+assert [x["name"] for x in rep["unmatched"]] == ["Nobody Atall"]
+users = {u["email"]: u for u in T.get("/api/admin/users").json()["users"]}
+assert users["a@x.sg"]["wc"] == "2027 Orientation" and users["e@x.sg"]["wc"] == "2027 Orientation" and users["c@x.sg"]["wc"] == "2027 Prefects' Camp"
+assert users["d@x.sg"]["wc"] == "2027 Orientation" and users["d@x.sg"]["wc_head"] == 1      # the head, found by first name
+assert any(x["head"] == "Vedant" for x in rep["heads_unclear"])
+auth.forget_users()
+assert A.post("/api/news", json={"title": "wc news", "scope": "wc", "dept": "2027 Orientation"}, headers=H).status_code == 403   # a plain member can't post
+assert D.post("/api/news", json={"title": "orientation news", "scope": "wc", "dept": "2027 Orientation"}, headers=H).status_code == 200
+assert D.post("/api/news", json={"title": "x", "scope": "wc", "dept": "2027 Prefects' Camp"}, headers=H).status_code == 403
+assert D.post("/api/events", json={"title": "ori day", "date": "2026-11-05", "scope": "wc", "dept": "2027 Orientation"}, headers=H).status_code == 200
+titles = lambda c: sorted(n["title"] for n in c.get("/api/news").json()["news"])
+assert titles(A) == ["orientation news"] and titles(C) == [] and titles(F) == []          # only that committee sees it
+seen = lambda c: sorted(e["title"] for e in c.get("/api/calendar?from=2026-11-01&to=2026-11-30").json()["events"])
+assert seen(A) == ["ori day"] and seen(C) == []
+assert "2027 Orientation" in T.get("/api/me").json()["user"]["post_targets"]["wcs"]
+assert T.post("/api/events", json={"title": "t ev", "date": "2026-11-06", "scope": "wc", "dept": "2027 Orientation"}, headers=H).status_code == 200
+assert titles(T) == ["orientation news"]
+# set by hand
+uid = users["f@x.sg"]["id"]
+assert T.patch("/api/admin/users/" + uid, json={"wc": "2027 Prefects' Camp"}, headers=H).status_code == 200
+assert T.patch("/api/admin/users/" + uid, json={"wc_head": True}, headers=H).status_code == 200
+auth.forget_users()
+assert login("f@x.sg").get("/api/me").json()["user"]["post_targets"]["wcs"] == ["2027 Prefects' Camp"]
+print("ok")
+'''
+
+
+def test_working_committees_import_visibility_and_posting():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", WC_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

@@ -185,14 +185,25 @@ def my_duties(con, u: dict, start: date, end: date) -> dict:
     return {"duties": out, "needs_term_start": not known and bool(posts or ics), "on_roster": bool(posts or ics or brk)}
 
 
+def _audience_sql(u: dict) -> tuple[str, list]:
+    """SQL (starting with OR) and its arguments for the department and working-committee posts this person can see."""
+    vd, vw = auth.visible_depts(u), auth.visible_wcs(u)
+    sql, args = "", []
+    for scope, names in (("dept", vd), ("wc", vw)):
+        if names:
+            sql += f" OR (scope = '{scope}' AND dept IN ({','.join('?' * len(names))}))"
+            args += names
+    return sql, args
+
+
 def _news_visible(con, u: dict | None, limit: int) -> list[dict]:
     """Announcements this person may see: the whole board's, their department's (or their branch's), and their own."""
-    vd = auth.visible_depts(u)
     q = "SELECT * FROM news WHERE scope = 'board'"
     args: list = []
     if u:
-        q += " OR owner_id = ?" + (f" OR (scope = 'dept' AND dept IN ({','.join('?' * len(vd))}))" if vd else "")
-        args += [u["id"]] + vd
+        more, extra = _audience_sql(u)
+        q += " OR owner_id = ?" + more
+        args += [u["id"]] + extra
     return db.rows(con.execute(q + " ORDER BY date DESC, id DESC LIMIT ?", args + [limit]))
 
 
@@ -203,9 +214,9 @@ def _events_between(con, start: str, end: str, u: dict | None) -> list[dict]:
     if u is None:
         q += " AND scope = 'board' AND public = 1"
     else:
-        vd = auth.visible_depts(u)
-        q += " AND (scope = 'board' OR (scope = 'me' AND owner_id = ?)" + (f" OR (scope = 'dept' AND dept IN ({','.join('?' * len(vd))}))" if vd else "") + ")"
-        args += [u["id"]] + vd
+        more, extra = _audience_sql(u)
+        q += " AND (scope = 'board' OR (scope = 'me' AND owner_id = ?)" + more + ")"
+        args += [u["id"]] + extra
     return db.rows(con.execute(q + " ORDER BY date, COALESCE(time, '')", args))
 
 
@@ -741,7 +752,28 @@ async def import_roster(request: Request):
 @require(*MANAGERS)
 async def users_list(request: Request):
     with db.tx() as con:
-        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, dept, position, active, admin FROM users ORDER BY role, name")), "depts": list(auth.DEPTS)})
+        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, dept, position, active, admin, wc, wc_head FROM users ORDER BY role, name")), "depts": list(auth.DEPTS),
+                             "wcs": db.rows(con.execute("SELECT name, head FROM working_committees ORDER BY name"))})
+
+
+@require(*MANAGERS)
+async def wc_import(request: Request):
+    """Upload the working-committee allocation workbook: replaces the committees and everyone's membership."""
+    from . import wc
+    form = await request.form(max_part_size=MAX_UPLOAD)
+    f = form.get("file")
+    if not f or not hasattr(f, "read"):
+        return err("Choose the allocation file (.csv or .xlsx).")
+    try:
+        committees = wc.parse(await f.read(), getattr(f, "filename", "") or "")
+    except Exception:
+        return err("Couldn't read that file. It should be the CSV (name, working_committee, head) or the .xlsx with one tab per committee.")
+    if not committees:
+        return err("No working committees found: each tab needs the member names in column B.")
+    with db.tx() as con:
+        report = wc.apply(con, committees)
+    auth.forget_users()
+    return JSONResponse({"ok": True, **report})
 
 
 @require(*MANAGERS)
@@ -844,6 +876,17 @@ async def users_update(request: Request):
                 return err("You can't remove your own admin access.")
             auth.forget_users()
             con.execute("UPDATE users SET admin = ? WHERE id = ?", (1 if b["admin"] else 0, uid))
+        if "wc" in b:
+            name = s(b["wc"], 80)
+            if name and not con.execute("SELECT 1 FROM working_committees WHERE name = ?", (name,)).fetchone():
+                return err("That working committee doesn't exist. Import the allocation sheet first.")
+            auth.forget_users()
+            con.execute("UPDATE users SET wc = ?, wc_head = 0 WHERE id = ?", (name or None, uid))
+        if "wc_head" in b:
+            if not (u.get("wc") or b.get("wc")):
+                return err("Put them in a working committee first.")
+            auth.forget_users()
+            con.execute("UPDATE users SET wc_head = ? WHERE id = ?", (1 if b["wc_head"] else 0, uid))
         if "active" in b:
             if uid == actor["id"]:
                 return err("You can't deactivate your own account.")
@@ -931,7 +974,7 @@ async def news_create(request: Request):
     if not s(b.get("title")):
         return err("Add a title.")
     scope = s(b.get("scope"), 10) or "board"
-    if scope not in ("dept", "board"):
+    if scope not in ("dept", "wc", "board"):
         return err("Choose who should see it.")
     tg = auth.post_targets(u)
     dept = s(b.get("dept"), 60) or u.get("dept") or ""
@@ -939,9 +982,11 @@ async def news_create(request: Request):
         return err("Only exco and teachers can post to the whole board.", 403)
     if scope == "dept" and dept not in tg["depts"]:
         return err("You can't post to that department.", 403)
+    if scope == "wc" and dept not in tg["wcs"]:
+        return err("You can't post to that working committee.", 403)
     with db.tx() as con:
         con.execute("INSERT INTO news(id, date, title, body, owner_id, dept, scope) VALUES (?,?,?,?,?,?,?)",
-                    (db.new_id(), date.today().isoformat(), s(b.get("title"), 200), s(b.get("body"), 3000), u["id"], dept if scope == "dept" else None, scope))
+                    (db.new_id(), date.today().isoformat(), s(b.get("title"), 200), s(b.get("body"), 3000), u["id"], dept if scope in ("dept", "wc") else None, scope))
     return JSONResponse({"ok": True})
 
 
@@ -960,7 +1005,7 @@ async def events_create(request: Request):
     b = await body(request)
     u = request.state.user
     scope = s(b.get("scope"), 10) or "board"
-    if scope not in ("me", "dept", "board"):
+    if scope not in ("me", "dept", "wc", "board"):
         return err("Choose who can see the event.")
     tg = auth.post_targets(u)
     dept = s(b.get("dept"), 60) or u.get("dept") or ""
@@ -968,6 +1013,8 @@ async def events_create(request: Request):
         return err("Only exco and teachers can add events for the whole board.", 403)
     if scope == "dept" and dept not in tg["depts"]:
         return err("You can't post to that department." if tg["depts"] else "Your account isn't in a department yet. Ask an exco member to set it in Admin.", 403)
+    if scope == "wc" and dept not in tg["wcs"]:
+        return err("You can't post to that working committee.", 403)
     d, e, t = s(b.get("date"), 10), s(b.get("end_date"), 10), s(b.get("time"), 20)
     if not s(b.get("title")) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
         return err("Add a title and a date.")
@@ -977,7 +1024,7 @@ async def events_create(request: Request):
     with db.tx() as con:
         con.execute("INSERT INTO events(id, date, title, note, public, end_date, time, owner_id, dept, scope) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (eid, d, s(b.get("title"), 200), s(b.get("note"), 500), 1 if (b.get("public") and scope == "board") else 0,
-                     e if e and e != d else None, t or None, u["id"], dept if scope == "dept" else None, scope))
+                     e if e and e != d else None, t or None, u["id"], dept if scope in ("dept", "wc") else None, scope))
     return JSONResponse({"ok": True, "id": eid})
 
 
@@ -1136,6 +1183,7 @@ routes = [
     Route("/api/admin/users", users_list),
     Route("/api/admin/users", users_create, methods=["POST"]),
     Route("/api/admin/users/import", users_import, methods=["POST"]),
+    Route("/api/admin/wc", wc_import, methods=["POST"]),
     Route("/api/admin/users/{uid}", users_update, methods=["PATCH"]),
     Route("/api/admin/settings", settings_get),
     Route("/api/admin/settings", settings_put, methods=["PUT"]),
