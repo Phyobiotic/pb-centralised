@@ -69,3 +69,61 @@ def test_first_teacher_and_csv_login_import():
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", IMPORT_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+POSTING_SCRIPT = r'''
+from starlette.testclient import TestClient
+from backend import cli, db
+from backend.app import app
+db.init()
+H = {"Origin": "http://testserver"}
+people = (("t@x.sg", "Teacher T", "teacher", None, None), ("sg@x.sg", "Sec Gen", "exco", "EXCO", "Secretary General"),
+          ("hp@x.sg", "Head Pre", "exco", "EXCO", "Head Prefect"), ("sp@x.sg", "Spirits H", "exco", "EXCO", "Spirits Head"),
+          ("ou@x.sg", "Outreach H", "exco", "EXCO", "Outreach Head"), ("cu@x.sg", "Culture H", "exco", "EXCO", "Culture Head"),
+          ("a@x.sg", "Prefect A", "prefect", "Communications", None), ("r@x.sg", "Prefect R", "prefect", "Raffles Rapport", None),
+          ("n@x.sg", "No Dept", "prefect", None, None))
+for em, nm, role, dept, pos in people:
+    cli.create_user(em, nm, role, password="password-123456", quiet=True, dept=dept, position=pos)
+def login(em):
+    c = TestClient(app, base_url="http://testserver"); r = c.post("/api/login", json={"email": em, "password": "password-123456"}, headers=H); assert r.status_code == 200, r.text; return c
+T, SG, HP, SP, OU, CU, A, R, N = (login(p[0]) for p in people)
+tg = lambda c: c.get("/api/me").json()["user"]["post_targets"]
+assert tg(T)["board"] and len(tg(T)["depts"]) == 7                                   # teacher: anywhere
+assert tg(SG) == {"board": True, "depts": []} and tg(HP) == {"board": True, "depts": []}   # secgen, HP/DHP: whole board only
+assert tg(SP)["depts"] == ["Raffles Rapport", "CCAs and Houses"] and tg(SP)["board"]
+assert tg(OU)["depts"] == ["Communications", "Social and Relations"]
+assert tg(CU)["depts"] == ["Community Development", "Student Standards"]
+assert tg(A) == {"board": False, "depts": ["Communications"]} and tg(N) == {"board": False, "depts": []}
+ev = lambda c, t, sc, dept="": c.post("/api/events", json={"title": t, "date": "2026-11-05", "scope": sc, "dept": dept}, headers=H).status_code
+assert ev(T, "t-comms", "dept", "Communications") == 200 and ev(T, "t-board", "board") == 200
+assert ev(SG, "sg-dept", "dept", "Communications") == 403 and ev(SG, "sg-board", "board") == 200
+assert ev(OU, "ou-comms", "dept", "Communications") == 200 and ev(OU, "ou-snr", "dept", "Social and Relations") == 200
+assert ev(OU, "ou-rara", "dept", "Raffles Rapport") == 403 and ev(OU, "ou-board", "board") == 200
+assert ev(A, "a-comms", "dept") == 200 and ev(A, "a-rara", "dept", "Raffles Rapport") == 403 and ev(N, "n-dept", "dept") == 403
+seen = lambda c: sorted(e["title"] for e in c.get("/api/calendar?from=2026-11-01&to=2026-11-30").json()["events"])
+assert "t-comms" in seen(A) and "ou-comms" in seen(A) and "ou-snr" not in seen(A) and "t-comms" not in seen(R)
+assert {"t-comms", "ou-comms", "ou-snr", "a-comms"} <= set(seen(OU)) and "ou-snr" in seen(T)     # a head sees their whole branch, a teacher everything
+assert "ou-comms" not in seen(SP) and "ou-snr" not in seen(SG)
+post = lambda c, t, sc, dept="": c.post("/api/news", json={"title": t, "body": "x", "scope": sc, "dept": dept}, headers=H).status_code
+assert post(T, "n-rara", "dept", "Raffles Rapport") == 200 and post(T, "n-board", "board") == 200
+assert post(SP, "n-sp-ccah", "dept", "CCAs and Houses") == 200 and post(SP, "n-sp-comms", "dept", "Communications") == 403
+assert post(A, "n-a", "dept") == 200 and post(A, "n-a-board", "board") == 403 and post(R, "n-r-comms", "dept", "Communications") == 403
+titles = lambda c: sorted(n["title"] for n in c.get("/api/news").json()["news"])
+assert titles(R) == ["n-board", "n-rara"] and titles(A) == ["n-a", "n-board"] and "n-rara" not in titles(OU) and "n-sp-ccah" in titles(SP)
+assert len(titles(T)) == 4
+assert [n["title"] for n in c_pub.get("/api/public").json()["news"]] == ["n-board"] if (c_pub := TestClient(app, base_url="http://testserver")) else 0
+nid = {n["title"]: n["id"] for n in A.get("/api/news").json()["news"]}
+assert R.delete("/api/admin/news/" + nid["n-a"], headers=H).status_code == 403          # only who posted it, or exco and teachers
+assert A.delete("/api/admin/news/" + nid["n-a"], headers=H).status_code == 200
+# a teacher is made without a class or reg no.
+r = T.post("/api/admin/users", json={"email": "t2@x.sg", "name": "T Two", "role": "teacher", "class": "3C", "reg": "5"}, headers=H); assert r.status_code == 200, r.text
+u = next(x for x in T.get("/api/admin/users").json()["users"] if x["email"] == "t2@x.sg"); assert not u["class"] and not u["reg"]
+print("ok")
+'''
+
+
+def test_who_can_post_events_and_announcements():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", POSTING_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

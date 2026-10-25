@@ -106,6 +106,27 @@ async function render() {
 window.addEventListener("hashchange", render);
 (async () => { try { ME = (await api("/api/me")).user; } catch (e) { ME = null; } render(); })();
 
+// Who a post (event or announcement) can go to: set by the server from the person's role, department and position.
+const targets = () => ME?.post_targets || { board: false, depts: [] };
+const canPost = () => targets().board || targets().depts.length > 0;
+function audienceOptions(withMe) {
+  const t = targets();
+  return `${withMe ? `<option value="me">Just me</option>` : ""}${t.board ? `<option value="board">The whole board</option>` : ""}${t.depts.length ? `<optgroup label="A department">${t.depts.map(d => `<option value="dept:${esc(d)}">${esc(d)}</option>`).join("")}</optgroup>` : ""}`;
+}
+const audience = v => v.startsWith("dept:") ? { scope: "dept", dept: v.slice(5) } : { scope: v, dept: "" };
+const newsTag = n => n.scope === "dept" ? ` <span class="small muted">· ${esc(n.dept)}</span>` : "";
+// The announcement form, used on the dashboard and in Admin. `done` runs after a post.
+function newsForm(done) {
+  return `<form class="form stack news-f"><label>Title<input class="n-t" required maxlength="200"></label><label>Text<textarea class="n-b" maxlength="3000"></textarea></label>
+    <label>Who sees it<select class="n-a">${audienceOptions(false)}</select></label><div class="n-err"></div><div><button class="primary">Post</button></div></form>`;
+}
+function wireNewsForm(root, done) {
+  const f = $(".news-f", root); if (!f) return;
+  f.onsubmit = async e => { e.preventDefault();
+    try { await api("/api/news", { method: "POST", json: { title: $(".n-t", f).value, body: $(".n-b", f).value, ...audience($(".n-a", f).value) } }); toast("Posted"); done(); }
+    catch (err) { $(".n-err", f).innerHTML = `<div class="note bad">${esc(err.message)}</div>`; } };
+}
+
 let CAL_MONTH = null;   // "YYYY-MM-01" of the month on screen
 let CAL_DUTIES = (() => { try { return localStorage.getItem("cal-duties") !== "0"; } catch (e) { return true; } })();
 async function pageCalendar(el) {
@@ -152,17 +173,15 @@ async function pageCalendar(el) {
       <div class="row2"><label>Date<input id="e-d" type="date" value="${day}" required></label><label>Last day (optional)<input id="e-e" type="date"></label></div>
       <label>Time (optional)<input id="e-tm" placeholder="e.g. 2:30–4:00 pm" maxlength="20"></label>
       <label>Note (optional)<input id="e-n" maxlength="500" placeholder="Where, what to bring…"></label>
-      <fieldset class="scope"><legend>Who can see it</legend>
-        <label class="check"><input type="radio" name="e-s" value="me" checked> Just me</label>
-        ${ME.dept ? `<label class="check"><input type="radio" name="e-s" value="dept"> ${esc(ME.dept)} <span class="hint">· everyone in the department</span></label>` : `<p class="small muted">Ask an exco member to put you in a department to share events with it.</p>`}
-        ${isManager() ? `<label class="check"><input type="radio" name="e-s" value="board"> The whole board</label>
-        <label class="check sub" id="e-pw" hidden><input type="checkbox" id="e-p" checked> Show to people who aren't signed in</label>` : ""}</fieldset>
+      <label>Who can see it<select id="e-s">${audienceOptions(true)}</select></label>
+      ${targets().board ? `<label class="check sub" id="e-pw" hidden><input type="checkbox" id="e-p" checked> Show to people who aren't signed in</label>` : ""}
+      ${!canPost() ? `<p class="small muted">Ask an exco member to put you in a department to share events with it.</p>` : ""}
       <div id="e-err"></div><div><button class="primary">Add event</button></div></form>`;
     dlg.showModal(); $("#e-t").focus();
     $("#c-x").onclick = close;
-    $$("input[name=e-s]", dlg).forEach(r => r.onchange = () => { const w = $("#e-pw"); if (w) w.hidden = $("input[name=e-s]:checked").value !== "board"; });
+    $("#e-s").onchange = () => { const w = $("#e-pw"); if (w) w.hidden = $("#e-s").value !== "board"; };
     $("#c-f").onsubmit = async e => { e.preventDefault();
-      try { await api("/api/events", { method: "POST", json: { title: $("#e-t").value, date: $("#e-d").value, end_date: $("#e-e").value, time: $("#e-tm").value, note: $("#e-n").value, scope: $("input[name=e-s]:checked").value, public: !!$("#e-p")?.checked } });
+      try { await api("/api/events", { method: "POST", json: { title: $("#e-t").value, date: $("#e-d").value, end_date: $("#e-e").value, time: $("#e-tm").value, note: $("#e-n").value, ...audience($("#e-s").value), public: !!$("#e-p")?.checked } });
         close(); toast("Event added"); render(); }
       catch (err) { $("#e-err").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; } };
   };
@@ -258,10 +277,12 @@ async function pageDash(el) {
       d.to_process.length ? `<div class="list">${d.to_process.map(b => `<a class="item" href="#booking/${b.id}"><span>${who(b)}<br><span class="small muted">${esc(b.offence || b.type)} · ${fmtD(b.date)}</span></span>${bst(b.status)}</a>`).join("")}</div>` : `<p class="muted">Nothing waiting.</p>`}</section>` : dutyHTML + mySlips}
     <section><div class="row between"><h2>Coming up</h2><a href="#calendar" class="small">Calendar</a></div>${
       d.events.length ? `<div class="list">${d.events.map(e => `<div class="evrow"><span><b>${esc(e.title)}</b>${e.note ? `<br><span class="small muted">${esc(e.note)}</span>` : ""}</span><span class="small muted">${evWhen(e)}</span></div>`).join("")}</div>` : `<p class="muted">Nothing on the calendar for the next three weeks.</p>`}
-      ${d.news.length ? `<h3 class="sub">Announcements</h3><div class="list block">${d.news.map(n => `<div><span><b>${esc(n.title)}</b> <span class="small muted">${fmtD(n.date)}</span>${n.body ? `<br><span class="small">${esc(n.body)}</span>` : ""}</span></div>`).join("")}</div>` : ""}</section>
+      ${d.news.length ? `<h3 class="sub">Announcements</h3><div class="list block">${d.news.map(n => `<div><span><b>${esc(n.title)}</b>${newsTag(n)} <span class="small muted">${fmtD(n.date)}</span>${n.body ? `<br><span class="small">${esc(n.body)}</span>` : ""}</span></div>`).join("")}</div>` : ""}
+      ${canPost() ? `<details id="d-post" class="post"><summary class="small">Post an announcement</summary>${newsForm()}</details>` : ""}</section>
     ${d.final_warnings ? `<section><div class="row between"><h2>On a final warning</h2><a href="#records" class="small" id="allw">Full VWTS list</a></div>${d.final_warnings.length ? `<div class="list">${d.final_warnings.map(s => `<a class="item" href="#student/${encodeURIComponent(s.id)}"><span>${who(s)}<br><span class="small muted">${esc(s.offence)}</span></span>${lvl(s.level)}</a>`).join("")}</div>` : `<p class="muted">No one.</p>`}</section>` : ""}
   </div>`;
   $("#allw") && ($("#allw").onclick = () => { REC_TAB = "warnings"; });
+  wireNewsForm($("#d-post") || document.createElement("div"), () => render());
 }
 
 /* ---------------- student picker (shared) ---------------- */
@@ -772,10 +793,12 @@ async function pageAdmin(el) {
     ab.innerHTML = `<div class="cols roles"><div class="stack">${roles.map(([r, n, info]) => { const us = d.users.filter(u => u.role === r);
         return `<section><div class="row between"><h2>${n} <span class="muted count">${us.length}</span></h2></div><p class="small muted">${info}</p>${us.length ? `<div class="list">${us.map(row).join("")}</div>` : `<p class="small muted">No ${n.toLowerCase()} logins yet.</p>`}</section>`; }).join("")}</div>
       <form id="uf" class="form"><div class="full"><h2>Add a login</h2></div><label class="full">Email<input id="u-e" type="email" required></label><label class="full">Full name (as on the roster)<input id="u-n" required></label>
-      <label>Role<select id="u-r">${roles.filter(([r]) => isTeacher() || r !== "teacher").map(([r, n]) => `<option value="${r}" ${r === "prefect" ? "selected" : ""}>${n}</option>`).join("")}</select></label><label>Class<input id="u-c" placeholder="3C"></label><label>Reg no.<input id="u-g" inputmode="numeric"></label>
+      <label>Role<select id="u-r">${roles.filter(([r]) => isTeacher() || r !== "teacher").map(([r, n]) => `<option value="${r}" ${r === "prefect" ? "selected" : ""}>${n}</option>`).join("")}</select></label><label class="u-cr">Class<input id="u-c"></label><label class="u-cr">Reg no.<input id="u-g" inputmode="numeric"></label>
       <label>Department<select id="u-d">${dopts({})}</select></label><label>Position<input id="u-p" placeholder="Chair, Secretary…"></label>
       <div class="full" id="ures"></div><div class="full"><button class="primary">Add login</button></div>
       <div class="full"><h2>Add many at once</h2><p class="small muted">A CSV with the columns <span class="mono">email,name,role</span> and, if you like, <span class="mono">class,reg,dept,position</span>. People who already have a login are skipped.</p><input type="file" id="ui" accept=".csv"><div id="uir"></div></div></form></div>`;
+    const crToggle = () => $$(".u-cr", ab).forEach(l => { l.hidden = $("#u-r").value === "teacher"; });
+    $("#u-r").onchange = crToggle; crToggle();
     const showPw = (where, pw) => { where.innerHTML = `<div class="note ok">Temporary password: <span class="mono">${esc(pw)}</span><br><span class="small">Give it to them privately. They choose their own when they first sign in.</span></div>`; };
     $("#uf").onsubmit = async e => { e.preventDefault(); try { const r = await api("/api/admin/users", { method: "POST", json: { email: $("#u-e").value, name: $("#u-n").value, role: $("#u-r").value, class: $("#u-c").value, reg: $("#u-g").value, dept: $("#u-d").value, position: $("#u-p").value } }); showPw($("#ures"), r.temporary_password); $("#uf").reset(); } catch (err) { $("#ures").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; } };
     $("#ui").onchange = async e => {
@@ -799,11 +822,11 @@ async function pageAdmin(el) {
     $$("[data-act]").forEach(b => b.onclick = async () => { try { await api("/api/admin/users/" + b.dataset.act, { method: "PATCH", json: { active: b.dataset.on === "1" } }); render(); } catch (err) { toast(err.message); } });
   }
   if (AD_TAB === "content") {
-    const d = await api("/api/public");
-    ab.innerHTML = `<div class="cols"><form id="nf" class="form stack"><h2>New announcement</h2><label>Title<input id="n-t" required></label><label>Text<textarea id="n-b"></textarea></label><div><button class="primary">Post</button></div>
-      <div class="list">${d.news.map(n => `<div><span>${esc(n.title)} <span class="small muted">${fmtD(n.date)}</span></span><button type="button" class="link danger" data-del="news/${n.id}">Delete</button></div>`).join("")}</div></form>
+    const d = await api("/api/news");
+    ab.innerHTML = `<div class="cols"><div class="stack"><h2>New announcement</h2>${newsForm()}
+      <div class="list">${d.news.map(n => `<div><span>${esc(n.title)}${newsTag(n)} <span class="small muted">${fmtD(n.date)}</span></span>${n.can_delete ? `<button type="button" class="link danger" data-del="news/${n.id}">Delete</button>` : ""}</div>`).join("")}</div></div>
       <section><h2>Events</h2><p class="muted">Board events are added and removed on the <a href="#calendar">Calendar</a>: tap a day, or use Add event.</p></section></div>`;
-    $("#nf").onsubmit = async e => { e.preventDefault(); await api("/api/admin/news", { method: "POST", json: { title: $("#n-t").value, body: $("#n-b").value } }); toast("Posted"); render(); };
+    wireNewsForm(ab, () => render());
     $$("[data-del]").forEach(b => b.onclick = async () => { await api("/api/admin/" + b.dataset.del, { method: "DELETE" }); render(); });
   }
   if (AD_TAB === "emails") {

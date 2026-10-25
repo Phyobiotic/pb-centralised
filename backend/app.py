@@ -5,6 +5,7 @@ Run:  python -m backend.serve      (or run.bat)
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import io
 import json
@@ -71,7 +72,7 @@ async def public_home(request: Request):
     today = date.today().isoformat()
     signed_in = auth.current_user(request) is not None
     with db.tx() as con:
-        news = db.rows(con.execute("SELECT * FROM news ORDER BY date DESC LIMIT 5"))
+        news = _news_visible(con, auth.current_user(request), 5)
         q = "SELECT * FROM events WHERE date >= ? AND scope = 'board'" + ("" if signed_in else " AND public = 1") + " ORDER BY date LIMIT 50"
         events = db.rows(con.execute(q, (today,)))
     return JSONResponse({"news": news, "events": events})
@@ -116,6 +117,7 @@ async def change_password(request: Request):
         if p := auth.password_problem(new):
             return err(p)
         con.execute("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?", (auth.hash_password(new), u["id"]))
+    auth.forget_users()
     return JSONResponse({"ok": True})
 
 
@@ -182,6 +184,17 @@ def my_duties(con, u: dict, start: date, end: date) -> dict:
     return {"duties": out, "needs_term_start": not known and bool(posts or ics), "on_roster": bool(posts or ics or brk)}
 
 
+def _news_visible(con, u: dict | None, limit: int) -> list[dict]:
+    """Announcements this person may see: the whole board's, their department's (or their branch's), and their own."""
+    vd = auth.visible_depts(u)
+    q = "SELECT * FROM news WHERE scope = 'board'"
+    args: list = []
+    if u:
+        q += " OR owner_id = ?" + (f" OR (scope = 'dept' AND dept IN ({','.join('?' * len(vd))}))" if vd else "")
+        args += [u["id"]] + vd
+    return db.rows(con.execute(q + " ORDER BY date DESC, id DESC LIMIT ?", args + [limit]))
+
+
 def _events_between(con, start: str, end: str, u: dict | None) -> list[dict]:
     """Events in a date range that this person may see: board events, their department's, and their own."""
     q = "SELECT * FROM events WHERE date <= ? AND COALESCE(NULLIF(end_date, ''), date) >= ?"
@@ -189,8 +202,9 @@ def _events_between(con, start: str, end: str, u: dict | None) -> list[dict]:
     if u is None:
         q += " AND scope = 'board' AND public = 1"
     else:
-        q += " AND (scope = 'board' OR (scope = 'me' AND owner_id = ?)" + (" OR (scope = 'dept' AND dept = ?)" if u.get("dept") else "") + ")"
-        args += [u["id"]] + ([u["dept"]] if u.get("dept") else [])
+        vd = auth.visible_depts(u)
+        q += " AND (scope = 'board' OR (scope = 'me' AND owner_id = ?)" + (f" OR (scope = 'dept' AND dept IN ({','.join('?' * len(vd))}))" if vd else "") + ")"
+        args += [u["id"]] + vd
     return db.rows(con.execute(q + " ORDER BY date, COALESCE(time, '')", args))
 
 
@@ -211,7 +225,7 @@ async def dashboard(request: Request):
                 """SELECT b.id, b.offence, b.status, s.name, s.class, s.reg FROM bookings b JOIN students s ON s.id = b.student_id
                    WHERE b.prefect_id = ? AND b.status = 'Awaiting slip' ORDER BY b.created_at DESC""", (u["id"],)))
         out["events"] = _events_between(con, t.isoformat(), (t + timedelta(days=20)).isoformat(), u)[:6]
-        out["news"] = db.rows(con.execute("SELECT * FROM news ORDER BY date DESC LIMIT 3"))
+        out["news"] = _news_visible(con, u, 3)
         if u["role"] == "teacher":   # the processing queue is for teachers only
             out["to_process"] = db.rows(con.execute(
                 """SELECT b.id, b.offence, b.type, b.status, b.date, s.name, s.class, s.reg FROM bookings b
@@ -750,9 +764,12 @@ async def users_create(request: Request):
         if con.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
             return err("There's already an account with that email.")
         dept = s(b.get("dept"), 60)
+        if role == "teacher":               # teachers have no class or reg no.
+            b = {**b, "class": ""}; reg = None
         con.execute("INSERT INTO users(id, email, name, role, class, reg, dept, position, password_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (db.new_id(), email, name, role, s(b.get("class"), 4).upper() or None, reg, dept if dept in auth.DEPTS else None,
                      s(b.get("position"), 60) or None, auth.hash_password(temp), db.now()))
+    auth.forget_users()
     return JSONResponse({"ok": True, "temporary_password": temp})
 
 
@@ -812,6 +829,7 @@ async def users_update(request: Request):
                 n = con.execute("SELECT COUNT(*) FROM users WHERE role = ? AND active = 1", (actor["role"],)).fetchone()[0]
                 if actor["role"] == "teacher" and n <= 1:
                     return err("You're the only teacher. Make another teacher account first, or Bookings to process will have no one.")
+            auth.forget_users()
             con.execute("UPDATE users SET role = ? WHERE id = ?", (role, uid))
         if "dept" in b:
             dept = s(b["dept"], 60)
@@ -821,11 +839,13 @@ async def users_update(request: Request):
         if "active" in b:
             if uid == actor["id"]:
                 return err("You can't deactivate your own account.")
+            auth.forget_users()
             con.execute("UPDATE users SET active = ? WHERE id = ?", (1 if b["active"] else 0, uid))
         if b.get("reset_password"):
             temp = secrets.token_urlsafe(9)
             con.execute("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?", (auth.hash_password(temp), uid))
             out["temporary_password"] = temp
+    auth.forget_users()
     return JSONResponse(out)
 
 
@@ -895,14 +915,36 @@ async def weekly_tally(request: Request):
     return JSONResponse({"ok": True})
 
 
-@require(*MANAGERS)
+@require()
 async def news_create(request: Request):
+    """An announcement for the whole board or for one department, under the same rules as calendar events."""
     b = await body(request)
+    u = request.state.user
     if not s(b.get("title")):
         return err("Add a title.")
+    scope = s(b.get("scope"), 10) or "board"
+    if scope not in ("dept", "board"):
+        return err("Choose who should see it.")
+    tg = auth.post_targets(u)
+    dept = s(b.get("dept"), 60) or u.get("dept") or ""
+    if scope == "board" and not tg["board"]:
+        return err("Only exco and teachers can post to the whole board.", 403)
+    if scope == "dept" and dept not in tg["depts"]:
+        return err("You can't post to that department.", 403)
     with db.tx() as con:
-        con.execute("INSERT INTO news(id, date, title, body) VALUES (?,?,?,?)", (db.new_id(), date.today().isoformat(), s(b.get("title"), 200), s(b.get("body"), 3000)))
+        con.execute("INSERT INTO news(id, date, title, body, owner_id, dept, scope) VALUES (?,?,?,?,?,?,?)",
+                    (db.new_id(), date.today().isoformat(), s(b.get("title"), 200), s(b.get("body"), 3000), u["id"], dept if scope == "dept" else None, scope))
     return JSONResponse({"ok": True})
+
+
+@require()
+async def news_list(request: Request):
+    u = request.state.user
+    with db.tx() as con:
+        items = _news_visible(con, u, 30)
+    for n in items:
+        n["can_delete"] = u["role"] in MANAGERS or n.get("owner_id") == u["id"]
+    return JSONResponse({"news": items})
 
 
 @require()
@@ -912,10 +954,12 @@ async def events_create(request: Request):
     scope = s(b.get("scope"), 10) or "board"
     if scope not in ("me", "dept", "board"):
         return err("Choose who can see the event.")
-    if scope == "board" and u["role"] not in MANAGERS:
+    tg = auth.post_targets(u)
+    dept = s(b.get("dept"), 60) or u.get("dept") or ""
+    if scope == "board" and not tg["board"]:
         return err("Only exco and teachers can add events for the whole board.", 403)
-    if scope == "dept" and not u.get("dept"):
-        return err("Your account isn't in a department yet. Ask an exco member to set it in Admin.")
+    if scope == "dept" and dept not in tg["depts"]:
+        return err("You can't post to that department." if tg["depts"] else "Your account isn't in a department yet. Ask an exco member to set it in Admin.", 403)
     d, e, t = s(b.get("date"), 10), s(b.get("end_date"), 10), s(b.get("time"), 20)
     if not s(b.get("title")) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
         return err("Add a title and a date.")
@@ -925,7 +969,7 @@ async def events_create(request: Request):
     with db.tx() as con:
         con.execute("INSERT INTO events(id, date, title, note, public, end_date, time, owner_id, dept, scope) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (eid, d, s(b.get("title"), 200), s(b.get("note"), 500), 1 if (b.get("public") and scope == "board") else 0,
-                     e if e and e != d else None, t or None, u["id"], u.get("dept") if scope == "dept" else None, scope))
+                     e if e and e != d else None, t or None, u["id"], dept if scope == "dept" else None, scope))
     return JSONResponse({"ok": True, "id": eid})
 
 
@@ -942,12 +986,18 @@ async def event_delete(request: Request):
     return JSONResponse({"ok": True})
 
 
-@require(*MANAGERS)
+@require()
 async def delete_item(request: Request):
     table = {"news": "news", "events": "events"}.get(request.path_params["kind"])
     if not table:
         return err("Not found.", 404)
+    u = request.state.user
     with db.tx() as con:
+        row = db.one(con.execute(f"SELECT owner_id FROM {table} WHERE id = ?", (request.path_params["id"],)))
+        if not row:
+            return err("Not found.", 404)
+        if u["role"] not in MANAGERS and row["owner_id"] != u["id"]:
+            return err("You can only delete what you posted.", 403)
         con.execute(f"DELETE FROM {table} WHERE id = ?", (request.path_params["id"],))
     return JSONResponse({"ok": True})
 
@@ -1084,6 +1134,8 @@ routes = [
     Route("/api/admin/outbox", outbox),
     Route("/api/admin/tally", weekly_tally, methods=["POST"]),
     Route("/api/admin/news", news_create, methods=["POST"]),
+    Route("/api/news", news_create, methods=["POST"]),
+    Route("/api/news", news_list),
     Route("/api/events", events_create, methods=["POST"]),
     Route("/api/events/{id}", event_delete, methods=["DELETE"]),
     Route("/api/admin/events", events_create, methods=["POST"]),
@@ -1115,7 +1167,15 @@ def _bootstrap_teacher():
 
 
 _bootstrap_teacher()
-app = Starlette(routes=routes, middleware=[
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    # few worker threads = few database connections, and a small host isn't swamped by a burst of page loads
+    import anyio.to_thread
+    anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("PB_THREADS", "8"))
+    yield
+
+
+app = Starlette(routes=routes, lifespan=lifespan, middleware=[
     Middleware(SameOrigin),
     Middleware(SessionMiddleware, secret_key=config.SECRET_KEY, session_cookie="ripb_session",
                max_age=14 * 24 * 3600, same_site="lax", https_only=config.HTTPS),

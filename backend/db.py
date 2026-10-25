@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS events (
   owner_id TEXT, dept TEXT, scope TEXT NOT NULL DEFAULT 'board'
 );
 CREATE TABLE IF NOT EXISTS news (
-  id TEXT PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, body TEXT
+  id TEXT PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, body TEXT,
+  owner_id TEXT, dept TEXT, scope TEXT NOT NULL DEFAULT 'board'
 );
 CREATE TABLE IF NOT EXISTS outbox (
   id TEXT PRIMARY KEY, created_at TEXT NOT NULL, to_addr TEXT NOT NULL,
@@ -181,33 +182,51 @@ def _plain(v):
     return v
 
 
+def is_write(sql: str) -> bool:
+    """True for statements that need a transaction around them (anything but a plain read)."""
+    t = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+    if t in ("SELECT", "SHOW"):
+        return False
+    if t == "WITH":
+        return bool(re.search(r"\b(INSERT|UPDATE|DELETE)\b", sql, re.I))
+    return True
+
+
+# Transaction pooler (port 6543) may hand every statement a different backend, so session settings don't stick there.
+POOLED_TX = ":6543/" in (DATABASE_URL or "")
+
+
 class _PsycopgDriver:
-    """One connection per thread, kept between requests. Set up with SET LOCAL search_path in every transaction, which
-    works through Supabase's session and transaction poolers alike."""
+    """One connection per thread, kept between requests, in autocommit. Reads go out as single statements (one round
+    trip each); BEGIN is sent only when a request first writes, and COMMIT only if it did. The search path is set once
+    per connection (per transaction, with SET LOCAL, behind a transaction pooler)."""
     def __init__(self):
-        self.conn, self.n = None, 0           # n = statements run in the current transaction
+        self.conn, self.intx = None, False
 
     def _connect(self):
         import psycopg
-        self.conn = psycopg.connect(DATABASE_URL, autocommit=False, prepare_threshold=None, connect_timeout=15)
-        self.n = 0
+        self.conn = psycopg.connect(DATABASE_URL, autocommit=True, prepare_threshold=None, connect_timeout=15)
+        self.intx = False
+        if not POOLED_TX:
+            self.conn.execute(f"SET search_path TO {PG_SCHEMA}")
 
-    def _run(self, fn):
+    def _run(self, fn, write):
         import psycopg
         for attempt in (0, 1):
+            fresh = not self.intx
             try:
                 if self.conn is None or self.conn.closed:
                     self._connect()
                 cur = self.conn.cursor()
-                if self.n == 0:
-                    cur.execute(f"SET LOCAL search_path TO {PG_SCHEMA}")
-                out = fn(cur)
-                self.n += 1
-                return out
+                if (write or POOLED_TX) and not self.intx:
+                    cur.execute("BEGIN")
+                    self.intx = True
+                    if POOLED_TX:
+                        cur.execute(f"SET LOCAL search_path TO {PG_SCHEMA}")
+                return fn(cur)
             except (psycopg.OperationalError, psycopg.InterfaceError):
-                fresh = self.n == 0
                 self.close()
-                if attempt or not fresh:      # a pooler may have dropped an idle connection: retry once, only at the start of a transaction
+                if attempt or not fresh:      # a pooler may have dropped an idle connection: retry once, only before the request has written
                     raise
 
     def run(self, sql, params):
@@ -215,23 +234,27 @@ class _PsycopgDriver:
             cur.execute(sql, params or None)
             cols = [d.name for d in cur.description] if cur.description else []
             return cols, (cur.fetchall() if cur.description else []), cur.rowcount
-        return self._run(go)
+        return self._run(go, is_write(sql))
 
     def runmany(self, sql, seq):
         def go(cur):
             cur.executemany(sql, seq)
             return [], [], cur.rowcount
-        return self._run(go)
+        return self._run(go, True)
+
+    def _end(self, word):
+        if self.intx and self.conn is not None and not self.conn.closed:
+            try:
+                self.conn.execute(word)
+            finally:
+                self.intx = False
+        self.intx = False
 
     def commit(self):
-        if self.conn is not None and not self.conn.closed:
-            self.conn.commit()
-        self.n = 0
+        self._end("COMMIT")
 
     def rollback(self):
-        if self.conn is not None and not self.conn.closed:
-            self.conn.rollback()
-        self.n = 0
+        self._end("ROLLBACK")
 
     def close(self):
         try:
@@ -239,7 +262,7 @@ class _PsycopgDriver:
                 self.conn.close()
         except Exception:
             pass
-        self.conn, self.n = None, 0
+        self.conn, self.intx = None, False
 
 
 class PgConn:
@@ -357,6 +380,8 @@ def init():
         with tx() as con:
             con.d.run(f"CREATE SCHEMA IF NOT EXISTS {PG_SCHEMA}", None)
             con.executescript(pg_schema())
+            for col in ("owner_id TEXT", "dept TEXT", "scope TEXT NOT NULL DEFAULT 'board'"):      # a database made before announcements had an audience
+                con.execute(f"ALTER TABLE news ADD COLUMN IF NOT EXISTS {col}")
             for k, v in DEFAULT_SETTINGS.items():
                 con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT DO NOTHING", (k, v))
         return
@@ -367,7 +392,8 @@ def init():
         con.executescript(SCHEMA)
         for table, col in (("ocr_lines", "fixed TEXT"), ("events", "end_date TEXT"), ("events", "time TEXT"), ("bookings", "reviewed_at TEXT"),
                            ("users", "dept TEXT"), ("users", "position TEXT"), ("events", "owner_id TEXT"), ("events", "dept TEXT"),
-                           ("events", "scope TEXT NOT NULL DEFAULT 'board'")):
+                           ("events", "scope TEXT NOT NULL DEFAULT 'board'"), ("news", "owner_id TEXT"), ("news", "dept TEXT"),
+                           ("news", "scope TEXT NOT NULL DEFAULT 'board'")):
             try:   # databases made before these columns existed
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
             except Exception:

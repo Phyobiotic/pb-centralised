@@ -61,15 +61,62 @@ def record_fail(email: str):
     _fails.setdefault(email, []).append(time.time())
 
 
+# Each exco head looks after a branch of departments. The Secretary General and the Head Prefect / Deputy Head Prefect
+# have no branch: they post to the whole board only.
+BRANCHES = {"spirits": ("Raffles Rapport", "CCAs and Houses"),
+            "outreach": ("Communications", "Social and Relations"),
+            "culture": ("Community Development", "Student Standards")}
+
+
+def branch_depts(u: dict) -> tuple:
+    pos = (u.get("position") or "").lower()
+    return next((d for key, d in BRANCHES.items() if key in pos), ())
+
+
+def post_targets(u: dict | None) -> dict:
+    """Where this person may post an event or an announcement: the whole board, and which departments."""
+    if not u:
+        return {"board": False, "depts": []}
+    if u["role"] == "teacher":                       # teachers aren't in a department: any of them, or everyone
+        return {"board": True, "depts": list(DEPTS)}
+    if u["role"] == "exco":
+        return {"board": True, "depts": list(branch_depts(u))}
+    return {"board": False, "depts": [u["dept"]] if u.get("dept") else []}
+
+
+def visible_depts(u: dict | None) -> list:
+    """Departments whose posts this person can see."""
+    if not u:
+        return []
+    if u["role"] == "teacher":
+        return list(DEPTS)
+    return sorted({*([u["dept"]] if u.get("dept") else []), *(branch_depts(u) if u["role"] == "exco" else ())})
+
+
+_USERS: dict = {}       # id -> (fetched at, row): saves a database trip on every request; cleared whenever users change
+USER_TTL = 30.0
+
+
+def forget_users():
+    _USERS.clear()
+
+
 def current_user(request: Request) -> dict | None:
     uid = request.session.get("uid")
     if not uid:
         return None
-    with db.tx() as con:
-        u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active FROM users WHERE id = ?", (uid,)))
+    hit = _USERS.get(uid)
+    if hit and time.time() - hit[0] < USER_TTL:
+        u = dict(hit[1])
+    else:
+        with db.tx() as con:
+            u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active FROM users WHERE id = ?", (uid,)))
+        if u:
+            _USERS[uid] = (time.time(), dict(u))
     if not u or not u["active"]:
         request.session.clear()
         return None
+    u["post_targets"] = post_targets(u)
     return u
 
 

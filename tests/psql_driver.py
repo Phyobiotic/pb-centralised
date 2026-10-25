@@ -31,7 +31,8 @@ class PsqlDriver:
     def __init__(self):
         cmd = shlex.split(os.environ["PB_TEST_PG"]) + ["-X", "-q", "-A", "-t"]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.n = 0
+        self.intx = False
+        self.started = False
 
     def _talk(self, text: str) -> str:
         self.p.stdin.write(text.rstrip().rstrip(";") + ";\n\\echo " + END + "\n")
@@ -49,18 +50,22 @@ class PsqlDriver:
             raise RuntimeError("".join(lines).strip())
         return "".join(lines)
 
-    def _begin(self):
-        if self.n == 0:
+    def _begin(self, write):
+        """Same rules as the real driver: session search_path once, BEGIN only when a request first writes."""
+        if not self.started:
+            self._talk("SET search_path TO hub")
+            self.started = True
+        if write and not self.intx:
             self._talk("BEGIN")
-            self._talk("SET LOCAL search_path TO hub")
+            self.intx = True
 
     def _fill(self, sql, params):
         it = iter(params or [])
         return re.sub(r"%%|%s", lambda m: "%" if m.group(0) == "%%" else _lit(next(it)), sql) if params else sql
 
     def run(self, sql, params):
-        self._begin()
-        self.n += 1
+        from backend.db import is_write
+        self._begin(is_write(sql))
         text = self._fill(sql, params).strip().rstrip(";")
         head = text.split(None, 1)[0].upper()
         try:
@@ -75,24 +80,24 @@ class PsqlDriver:
             self._talk(text)
             return [], [], -1
         except RuntimeError:
-            self.n += 0
             raise
 
     def runmany(self, sql, seq):
+        self._begin(True)
         total = 0
         for row in seq:
             total += self.run(sql, list(row))[2]
         return [], [], total
 
     def commit(self):
-        if self.n:
+        if self.intx:
             self._talk("COMMIT")
-        self.n = 0
+        self.intx = False
 
     def rollback(self):
-        if self.n:
+        if self.intx:
             self._talk("ROLLBACK")
-        self.n = 0
+        self.intx = False
 
     def close(self):
         try:
