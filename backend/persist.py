@@ -97,8 +97,11 @@ def _wanted(rel: Path, recursive: bool, ends) -> bool:
     return (recursive or len(rel.parts) == 2) and (not ends or rel.suffix in ends)
 
 
-def restore():
-    """Bring the saved copy back before the site starts. A local database that already exists is left alone."""
+def restore(background: bool = False):
+    """Bring the saved copy back before the site starts. A local database that already exists is left alone.
+    background=True: only the database and the trained models are fetched now (the site needs them to answer);
+    slip photos and the training pictures come back in a background thread, so a host that checks the site is up
+    isn't kept waiting while hundreds of files download."""
     if not enabled():
         return
     try:
@@ -111,8 +114,20 @@ def restore():
                 if e.code not in (400, 404):
                     raise
                 log.info("no saved database yet: starting empty")
-        n = 0
-        for folder, recursive, ends in SYNC:
+        _restore_folders([x for x in SYNC if x[0] == "models"])
+        rest = [x for x in SYNC if x[0] != "models"]
+        if background:
+            threading.Thread(target=_restore_folders, args=(rest,), daemon=True, name="persist-restore").start()
+        else:
+            _restore_folders(rest)
+    except Exception as e:
+        log.error("restore failed (%s): starting with what is on disk", type(e).__name__)
+
+
+def _restore_folders(folders):
+    n = 0
+    try:
+        for folder, recursive, ends in folders:
             for key in _list(folder):
                 rel = Path(key)
                 if not _wanted(rel, recursive, ends):
@@ -125,7 +140,7 @@ def restore():
                 _state[key] = dest.stat().st_mtime_ns
         log.info("restored %d files", n)
     except Exception as e:
-        log.error("restore failed (%s): starting with what is on disk", type(e).__name__)
+        log.error("restore failed (%s): continuing with what is on disk", type(e).__name__)
 
 
 def _sig():

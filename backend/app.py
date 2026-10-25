@@ -155,12 +155,13 @@ def my_duties(con, u: dict, start: date, end: date) -> dict:
     brk = [x for x in db.rows(con.execute("SELECT day, slot, location, prefect_name FROM roster_break")) if mine(x["prefect_name"])]
     weeks = [r[0] for r in con.execute("SELECT week FROM roster_posts UNION SELECT week FROM roster_ic")]
     last_week = max(weeks) if weeks else None
-    known = _term_start(con) is not None
+    t0 = _term_start(con)             # read once: asking the database for it on every day cost a round trip each
+    known = t0 is not None
     out = []
     d = start
     while d <= end:
         if d.weekday() < 5:
-            wk = term_week(con, d)
+            wk = (d - t0).days // 7 + 1 if t0 and d >= t0 else None
             if known and wk is not None and (last_week is None or wk <= last_week):
                 for p in posts:
                     if p["week"] == wk:
@@ -218,13 +219,17 @@ async def dashboard(request: Request):
                    ORDER BY b.created_at LIMIT 30"""))
         if u["role"] in ("standards", "teacher"):   # who is one warning from a booking
             st = db.settings(con)
+            # two queries for everyone, not two per student: the database can be far away, and every query costs a round trip
+            by_student: dict = {}
+            for w in con.execute("SELECT * FROM warnings WHERE booking_id IS NULL AND voided = 0 ORDER BY date, created_at"):
+                by_student.setdefault(w["student_id"], []).append(dict(w))
             near = []
-            for r in con.execute("SELECT DISTINCT student_id FROM warnings WHERE booking_id IS NULL AND voided = 0"):
-                lv = vwts.level(vwts.active(con, r[0]), st["vwts_rule"])
-                if lv["level"] >= 2:
-                    stu = student(con, r[0])
-                    if stu:
-                        near.append({**stu, **lv})
+            if by_student:
+                studs = {r["id"]: dict(r) for r in con.execute("SELECT * FROM students")}
+                for sid, ws in by_student.items():
+                    lv = vwts.level(ws, st["vwts_rule"])
+                    if lv["level"] >= 2 and sid in studs:
+                        near.append({**studs[sid], **lv})
             out["final_warnings"] = near[:20]
     return JSONResponse(out)
 
@@ -271,8 +276,14 @@ async def students_search(request: Request):
                 res = [x for _, x in sorted(((name_sim(q, x["name"]), x) for x in allst), key=lambda t: -t[0]) if _ > 0.7][:15]
         else:
             res = []
-        for r in res:
-            r.update(vwts.level(vwts.active(con, r["id"]), rule))
+        if res:     # everyone's active warnings in one query, not one query per student
+            marks = ",".join("?" * len(res))
+            ws: dict = {}
+            for w in con.execute(f"SELECT * FROM warnings WHERE booking_id IS NULL AND voided = 0 AND student_id IN ({marks}) ORDER BY date, created_at",
+                                 [r["id"] for r in res]):
+                ws.setdefault(w["student_id"], []).append(dict(w))
+            for r in res:
+                r.update(vwts.level(ws.get(r["id"], []), rule))
     return JSONResponse({"students": res})
 
 
@@ -1085,7 +1096,7 @@ routes = [
 ]
 
 from . import persist
-persist.restore()      # on a host that wipes its disk: bring the saved data back first (does nothing on a laptop)
+persist.restore(background=True)      # on a host that wipes its disk: bring the saved data back first (does nothing on a laptop)
 db.init()
 persist.start()
 
