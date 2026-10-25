@@ -33,7 +33,10 @@ def _load_dotenv():
 
 _load_dotenv()
 
-DATA_DIR = Path(os.environ.get("PB_DATA_DIR", ROOT / "data"))
+# On Vercel (serverless) the project's files are read-only and nothing on disk outlives a request, so the working folder
+# is /tmp and everything that must last lives in Postgres and the Supabase bucket.
+SERVERLESS = bool(os.environ.get("VERCEL"))
+DATA_DIR = Path(os.environ.get("PB_DATA_DIR", "/tmp/pb" if SERVERLESS else ROOT / "data"))
 DB_PATH = DATA_DIR / "pb.db"
 # Postgres (Supabase) instead of the SQLite file. A secret: it holds the database password. See DEPLOY.md.
 def _fix_db_url(u: str) -> str:
@@ -62,6 +65,8 @@ for d in (DATA_DIR, UPLOAD_DIR, DATASET_DIR, MODEL_DIR):
 def _secret():
     if os.environ.get("PB_SECRET_KEY"):
         return os.environ["PB_SECRET_KEY"]
+    if SERVERLESS:      # every instance would invent its own and sign everyone out on each request
+        raise RuntimeError("Set PB_SECRET_KEY in Vercel's environment variables (any long random text).")
     f = DATA_DIR / "secret.key"  # generated once, so sessions survive restarts
     if not f.exists():
         f.write_text(secrets.token_hex(32))

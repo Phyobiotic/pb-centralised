@@ -17,7 +17,8 @@ def queue(con, to_addr: str, subject: str, body: str, kind: str) -> str:
     con.execute("INSERT INTO outbox(id, created_at, to_addr, subject, body, kind) VALUES (?,?,?,?,?,?)",
                 (mid, db.now(), to_addr or "(no address set)", subject, body, kind))
     if config.SMTP_HOST and to_addr and "@" in to_addr:
-        threading.Thread(target=_send, args=(mid, to_addr, subject, body), daemon=True).start()
+        if not config.SERVERLESS:      # on serverless a background thread would be frozen when the request ends: the email stays in the outbox
+            threading.Thread(target=_send, args=(mid, to_addr, subject, body), daemon=True).start()
     return mid
 
 

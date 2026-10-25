@@ -1,7 +1,7 @@
 /* RIPB Hub
-   Direction: the board's own record book. Pages read like school paperwork, not an app: white paper,
-   ruled lines between sections and rows, dense tables, small square corners. No cards, no pills,
-   no shadows, nothing floating.
+   Direction: calm and physical. White paper, ruled sections, dense tables, soft corners; materials
+   (top bar, sheets, table heads) are translucent; controls answer on pointer-down; motion is short and
+   interruptible; the last block of this file ("Fluid pass") holds the system-font, tracking and motion rules.
    Colour: Raffles green is the board's colour and is used for structure (the masthead rule, section
    labels, the one main button, the current page); a muted gold marks warnings only, red marks problems only.
    Type: Segoe UI (the system font on the school's Windows machines; the Mac/phone system font elsewhere),
@@ -319,7 +319,7 @@ dialog h2 { font-size: 17px; }
 
 /* ---------- Data grid: records as a spreadsheet ---------- */
 .records { gap: 12px; }
-.grid-bar { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; }
+.grid-bar { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; margin-top: 16px; }
 .grid-bar .g-q { width: min(280px, 100%); padding: 6px 10px; font-size: 14px; }
 .g-inline { flex-direction: row !important; align-items: center; gap: 8px !important; font-size: 13px; }
 .g-inline select { width: auto; padding: 5px 8px; font-size: 13.5px; }
@@ -390,6 +390,7 @@ fieldset.scope legend { padding: 0; margin-bottom: 4px; font-size: 13px; color: 
 .utable .uedit label { font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
 .tag { font-size: 11px; border: 1px solid currentColor; border-radius: 4px; padding: 0 5px; opacity: .7; }
 .upager { margin-top: 10px; }
+#ab > .ulayout { margin-top: 16px; }
 .ulayout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 30px; align-items: start; }
 .uside { position: sticky; top: 16px; border: 1px solid var(--rule); border-radius: 8px; padding: 16px; }
 .uside .form { grid-template-columns: 1fr; }
@@ -414,3 +415,74 @@ main > * { min-width: 0; }
 .rosters h3 { margin: 22px 0 8px; font-size: 15px; }
 .rosters #wk-field { margin-bottom: 12px; }
 .rosters .tabs { margin-bottom: 16px; }
+
+
+/* ===== Fluid pass: type, materials, response, motion ===== */
+:root {
+  --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --radius: 8px;
+  --ease: cubic-bezier(0.2, 0.9, 0.3, 1);          /* settles without bounce (damping 1) */
+  --shadow-s: 0 1px 2px rgba(0,0,0,.06), 0 1px 1px rgba(0,0,0,.04);
+  --shadow-l: 0 24px 60px rgba(0,0,0,.22), 0 2px 8px rgba(0,0,0,.08);
+  --glass: rgba(255,255,255,.72);
+}
+@media (prefers-color-scheme: dark) { :root { --glass: rgba(24,28,27,.72); --shadow-l: 0 24px 60px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.4); } }
+body { font-size: 15px; line-height: 1.5; letter-spacing: 0; -webkit-font-smoothing: antialiased; font-optical-sizing: auto; }
+/* tracking and leading follow size: tight when large, neutral at body, a touch open when small */
+h1 { font-size: clamp(26px, 3.2vw, 34px); line-height: 1.1; letter-spacing: -0.025em; }
+h2 { line-height: 1.25; letter-spacing: -0.014em; }
+h3 { letter-spacing: -0.006em; }
+.small, .muted.small, th { letter-spacing: .005em; }
+.mono { letter-spacing: 0; }
+
+/* controls answer on pointer-down and let go quickly */
+button, .action, nav a, .chip, .chips label, .cd, .tabs button, .cands label, summary {
+  transition: transform 120ms var(--ease), background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  touch-action: manipulation;
+}
+button:active, .action:active { transform: scale(.97); transition-duration: 60ms; }
+.chips label:active, .chip:active { transform: scale(.96); transition-duration: 60ms; }
+nav a:active { transform: scale(.96); }
+.cd:active { transform: scale(.985); }
+
+/* materials: bar and table heads are glass, sheets are thick glass */
+.top { background: var(--bar-bg); border-bottom-color: color-mix(in srgb, var(--rule) 70%, transparent); }
+.tablewrap thead th, .utable thead th { background: var(--glass); -webkit-backdrop-filter: saturate(180%) blur(12px); backdrop-filter: saturate(180%) blur(12px); position: sticky; top: 0; }
+.tablewrap { border-radius: 12px; box-shadow: var(--shadow-s); }
+.note, .process, .uside, .drop { border-radius: 12px; }
+.uside { box-shadow: var(--shadow-s); }
+input, select, textarea { border-radius: var(--radius); transition: border-color 120ms ease, box-shadow 120ms ease; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 0; border-color: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 24%, transparent); }
+dialog { border: 0; border-radius: 16px; padding: 22px; background: color-mix(in srgb, var(--paper) 88%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(28px); backdrop-filter: saturate(180%) blur(28px); box-shadow: var(--shadow-l), 0 0 0 1px color-mix(in srgb, var(--rule) 80%, transparent); }
+dialog::backdrop { background: rgba(10,14,12,.28); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
+dialog[open] { animation: sheet-in 280ms var(--ease); transform-origin: 50% 40%; }
+dialog[open]::backdrop { animation: fade-in 200ms ease; }
+@keyframes sheet-in { from { opacity: 0; transform: translateY(10px) scale(.97); } }
+@keyframes fade-in { from { opacity: 0; } }
+dialog h2 { font-size: 19px; letter-spacing: -0.018em; }
+
+/* pages arrive from where the nav is: a short rise, no layout shift */
+#app > * { animation: rise 260ms var(--ease) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+#app.busy > * { animation: none; }
+.tabs button.on { transition-duration: 200ms; }
+.cd.now .n { box-shadow: 0 1px 3px color-mix(in srgb, var(--green) 40%, transparent); }
+
+/* the three accessibility switches */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  #app > * { animation: none; }
+  button:active, .action:active, .chips label:active, .chip:active, nav a:active, .cd:active { transform: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root { --bar-bg: var(--paper); --glass: var(--fill); }
+  .top, .tablewrap thead th, .utable thead th, dialog, dialog::backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  dialog { background: var(--paper); }
+}
+@media (prefers-contrast: more) {
+  :root { --rule: var(--rule-strong); --muted: var(--fg); --input: var(--fg); }
+  .top { background: var(--paper); border-bottom-color: var(--fg); }
+  .tablewrap, .uside, dialog { box-shadow: none; border: 1px solid var(--fg); }
+}
+@supports not (backdrop-filter: blur(1px)) { .top { background: var(--paper); } dialog { background: var(--paper); } }

@@ -19,7 +19,7 @@ from functools import wraps
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import db
+from . import config, db
 
 ROLES = ("prefect", "standards", "exco", "teacher")
 MANAGERS = ("exco", "teacher")
@@ -122,7 +122,7 @@ def visible_depts(u: dict | None) -> list:
 
 
 _USERS: dict = {}       # id -> (fetched at, row): saves a database trip on every request; cleared whenever users change
-USER_TTL = 30.0
+USER_TTL = 10.0 if config.SERVERLESS else 30.0   # on serverless each instance has its own copy, so keep it short
 
 
 def forget_users():

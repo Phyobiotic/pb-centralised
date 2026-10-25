@@ -94,3 +94,46 @@ def test_the_site_runs_on_postgres():
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off", "PB_DATABASE_URL": "postgresql://test/placeholder"}
         r = subprocess.run([sys.executable, "-c", PRE + SCENARIO], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout[-2000:] + r.stderr[-4000:]
+
+
+SERVERLESS_SCENARIO = r'''
+import json, urllib.error
+from starlette.testclient import TestClient
+from backend import cli, config, db, persist
+store = {}
+def fake(method, path, data=None, headers=None):
+    if path == "bucket": return b"{}"
+    key = path.split("/", 2)[2]
+    if method == "POST": store[key] = data; return b"{}"
+    if method == "DELETE": store.pop(key, None); return b"{}"
+    if key not in store: raise urllib.error.HTTPError("u", 404, "nf", {}, None)
+    return store[key]
+persist._request = fake
+assert config.SERVERLESS and persist.enabled()
+from backend.app import app
+H = {"Origin": "http://testserver"}
+cli.create_user("t@x.sg", "Teacher T", "teacher", password="password-123456", quiet=True)
+T = TestClient(app, base_url="http://testserver"); assert T.post("/api/login", json={"email": "t@x.sg", "password": "password-123456"}, headers=H).status_code == 200
+with db.tx() as con:
+    con.execute("INSERT INTO students(id, class, reg, name, active) VALUES ('s1', '2A', 1, 'LIM KOPI', 1)")
+    con.execute("INSERT INTO bookings(id, source, student_id, prefect_name, status, front_path, created_at, updated_at) VALUES ('b1','slip','s1','Prefect P','Submitted','r1_front.jpg','2026-10-24','2026-10-24')")
+# a photo saved by some other instance: only in the bucket
+store["uploads/r1_front.jpg"] = b"JPEGDATA"
+r = T.get("/api/bookings/b1/photo/front"); assert r.status_code == 200 and r.content == b"JPEGDATA", r.status_code
+# a photo this instance just wrote reaches the bucket when published
+(config.UPLOAD_DIR / "r2_front.jpg").write_bytes(b"NEW")
+persist.sync_once(); assert store["uploads/r2_front.jpg"] == b"NEW"
+# no shared memory between instances, so reads are never cached on the server
+a = T.get("/api/news"); b = T.get("/api/news"); assert "x-cache" not in a.headers and "x-cache" not in b.headers
+print("ok")
+'''
+
+
+def test_the_site_on_vercel_style_serverless():
+    if not available():
+        return
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off", "PB_DATABASE_URL": "postgresql://test/placeholder", "VERCEL": "1",
+               "PB_SECRET_KEY": "test-secret", "SUPABASE_URL": "https://x.supabase.co", "SUPABASE_SERVICE_KEY": "k"}
+        r = subprocess.run([sys.executable, "-c", PRE + SERVERLESS_SCENARIO], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout[-2000:] + r.stderr[-4000:]

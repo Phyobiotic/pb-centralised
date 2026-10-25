@@ -45,3 +45,17 @@ Use **made-up names only** while it's online, and keep `PB_GEMINI_PAID=test` unt
 ## Limits
 - Sign-in attempts are rate-limited in memory, fine for one server.
 - Student data on a server is a PDPA matter. Get the school's go-ahead before real names go in.
+
+---
+
+# Option B: Vercel (no sleeping, 2 GB, Singapore)
+
+The whole site runs as one Vercel Function (`api/index.py`); `vercel.json` sets the Singapore region and copies `frontend/` to Vercel's CDN. Nothing is kept on the function's disk: data is in Supabase Postgres, slip photos go straight to the private bucket.
+
+1. **Database address.** Supabase → Connect → **Transaction pooler** (port **6543**), password filled in. (Many short-lived instances share the pooler; the session pooler would run out of connections.) Best: a Supabase project in the **Singapore** region.
+2. **Vercel.** vercel.com → Add New → Project → import the private GitHub repo. Framework preset **Other**; leave the build settings (they come from `vercel.json`).
+3. **Environment variables** (Project → Settings → Environment Variables): `PB_DATABASE_URL` (step 1), `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `PB_SECRET_KEY` (any long random text; keep it the same forever), `PB_HTTPS=1`, `GEMINI_API_KEY`, `PB_CLOUD_READER=gemini`, `PB_GEMINI_PAID=test`, and optionally `PB_FIRST_TEACHER_EMAIL/NAME/PASSWORD` for a brand-new database.
+4. **Deploy.** Open `<your>.vercel.app/api/health`. After the first successful start you can add `PB_SKIP_INIT=1` to save about a second on cold starts.
+5. Hobby (free) is for non-commercial use, which fits a school project. Limits that matter: 4.5 MB per request (the site shrinks slip photos in the browser before sending), 300 seconds per request, 2 GB of memory.
+
+What changes compared with Render: no in-memory read cache on the server (separate instances can't share it), a 10-second instead of 30-second login cache, outgoing emails stay in the Emails page (no background sending), and the first request after a quiet spell takes a moment to start the function.

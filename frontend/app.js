@@ -395,12 +395,25 @@ async function pageBook(el, attachTo) {
   ["front", "back"].forEach(k => pageBookRebind(k, st));
   $("#read").onclick = async () => {
     $("#read").disabled = true; $("#readout").innerHTML = `<p class="muted">Reading the slip…</p>`;
-    const fd = new FormData(); fd.append("front", st.front); if (st.back) fd.append("back", st.back);
+    const fd = new FormData(); fd.append("front", await shrink(st.front)); if (st.back) fd.append("back", await shrink(st.back));
     try { st.reading = await api("/api/slips/read", { method: "POST", body: fd }); showReading(st); showForm(st, attach); }
     catch (err) { $("#readout").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; }
     $("#read").disabled = false;
   };
   $("#manual").onclick = () => { st.reading = null; $("#readout").innerHTML = ""; showForm(st, attach); };
+}
+// Phone photos can be 5-10 MB; hosts cap a request at about 4.5 MB. Shrink to what the reader uses (2400 px, ~1 MB): faster to upload too.
+async function shrink(f, max = 2400) {
+  try {
+    if (f.size < 1.5e6 && f.type === "image/jpeg") return f;
+    const bm = await createImageBitmap(f, { imageOrientation: "from-image" });
+    const k = Math.min(1, max / Math.max(bm.width, bm.height));
+    const c = document.createElement("canvas"); c.width = Math.round(bm.width * k); c.height = Math.round(bm.height * k);
+    c.getContext("2d").drawImage(bm, 0, 0, c.width, c.height);
+    let b = null;
+    for (const q of [0.9, 0.8, 0.7, 0.6]) { b = await new Promise(r => c.toBlob(r, "image/jpeg", q)); if (b && b.size < 2e6) break; }
+    return b ? new File([b], "slip.jpg", { type: "image/jpeg" }) : f;
+  } catch (e) { return f; }
 }
 function pageBookRebind(k, st) {
   $("#f-" + k).onchange = e => {

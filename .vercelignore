@@ -1,0 +1,10 @@
+data
+tests
+deploy
+*.bat
+Dockerfile
+render.yaml
+requirements-trocr.txt
+.env
+.git
+__pycache__

@@ -435,6 +435,12 @@ async def warnings_void(request: Request):
 
 # ---------------- booking slips ----------------
 
+async def _publish():
+    """Serverless: save new photos and training crops to the bucket before answering, because nothing is kept on disk afterwards."""
+    if config.SERVERLESS:
+        await run_in_threadpool(persist.sync_once)
+
+
 def _save_upload(data: bytes, name: str) -> str:
     p = config.UPLOAD_DIR / name
     p.write_bytes(data)
@@ -464,12 +470,15 @@ async def slip_read(request: Request):
     rid = db.new_id()
     crops = {k: v for k, v in reading.crops.items() if v is not None}
     np.savez_compressed(config.UPLOAD_DIR / f"{rid}_crops.npz", **crops)
+    front_name = _save_upload(fb, f"{rid}_front.jpg")
+    back_name = _save_upload(bb, f"{rid}_back.jpg") if bb else None
+    await _publish()
     with db.tx() as con:
         con.execute("INSERT INTO slip_reads(id, user_id, created_at, front_path, back_path, crops_path, reading_json) VALUES (?,?,?,?,?,?,?)",
-                    (rid, request.state.user["id"], db.now(), _save_upload(fb, f"{rid}_front.jpg"),
-                     _save_upload(bb, f"{rid}_back.jpg") if bb else None, f"{rid}_crops.npz",
+                    (rid, request.state.user["id"], db.now(), front_name, back_name, f"{rid}_crops.npz",
                      json.dumps({k: v for k, v in reading.public().items() if k != "previews"})))
     _save_lines(rid, reading.lines)
+    await _publish()
     out = reading.public()
     out["read_id"] = rid
     return JSONResponse(out)
@@ -528,7 +537,7 @@ def _learn_from(rid: str, bid: str, confirmed: dict):
     """Save field crops + the text the prefect confirmed as OCR training data."""
     from .ocr import dataset
     p = config.UPLOAD_DIR / f"{rid}_crops.npz"
-    if not p.exists():
+    if not persist.fetch(f"uploads/{p.name}"):
         return
     crops = np.load(p)
     for field, text in confirmed.items():
@@ -602,6 +611,7 @@ async def bookings_create(request: Request):
         except Exception as e:
             log.warning("couldn't label line images: %s", e)
         (config.UPLOAD_DIR / f"{rid}_crops.npz").unlink(missing_ok=True)
+        await _publish()
     return JSONResponse({"id": bid})
 
 
@@ -653,6 +663,8 @@ async def booking_photo(request: Request):
     with db.tx() as con:
         b = db.one(con.execute("SELECT prefect_id, front_path, back_path FROM bookings WHERE id = ?", (request.path_params["bid"],)))
     if not b or not _booking_visible(u, b) or side not in ("front", "back") or not b[f"{side}_path"]:
+        return err("Photo not found.", 404)
+    if not persist.fetch(f"uploads/{b[f'{side}_path']}"):
         return err("Photo not found.", 404)
     return FileResponse(config.UPLOAD_DIR / b[f"{side}_path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
@@ -1066,6 +1078,8 @@ class ReadCache(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         path = request.url.path
+        if config.SERVERLESS and os.environ.get("PB_READ_CACHE") != "1":      # separate instances don't share memory, so a write on one couldn't clear the others
+            return await call_next(request)
         if request.method not in ("GET", "HEAD"):
             resp = await call_next(request)
             if path.startswith("/api/"):
@@ -1236,9 +1250,19 @@ routes = [
 ]
 
 from . import persist
-persist.restore(background=True)      # on a host that wipes its disk: bring the saved data back first (does nothing on a laptop)
-db.init()
-persist.start()
+if config.SERVERLESS:
+    # no background threads or restore here: the instance may be frozen between requests. Photos are saved to the bucket
+    # as they arrive (see _publish) and fetched when needed (persist.fetch).
+    if not db.IS_PG:
+        raise RuntimeError("On Vercel, set PB_DATABASE_URL (the Supabase transaction-pooler address, port 6543).")
+    if not persist.enabled():
+        raise RuntimeError("On Vercel, set SUPABASE_URL and SUPABASE_SERVICE_KEY: slip photos are kept in the Supabase bucket.")
+    if os.environ.get("PB_SKIP_INIT") != "1":      # the tables exist after the first start: set PB_SKIP_INIT=1 to save a second on cold starts
+        db.init()
+else:
+    persist.restore(background=True)      # on a host that wipes its disk: bring the saved data back first (does nothing on a laptop)
+    db.init()
+    persist.start()
 
 
 def _bootstrap_teacher():
@@ -1276,7 +1300,7 @@ async def lifespan(_app):
     # few worker threads = few database connections, and a small host isn't swamped by a burst of page loads
     import anyio.to_thread
     n = anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("PB_THREADS", "8"))
-    warm = asyncio.create_task(_warm_connections(n)) if db.IS_PG else None
+    warm = asyncio.create_task(_warm_connections(n)) if db.IS_PG and not config.SERVERLESS else None
     yield
     if warm:
         warm.cancel()

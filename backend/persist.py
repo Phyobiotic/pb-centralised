@@ -194,6 +194,23 @@ def sync_once():
             log.error("sync failed (%s%s); will try again", type(e).__name__, code)   # never the key
 
 
+def fetch(rel: str) -> bool:
+    """Bring one saved file back under the data folder if it isn't here (serverless: another instance saved it). True if it is there now."""
+    dest = config.DATA_DIR / rel
+    if dest.exists():
+        return True
+    if not enabled():
+        return False
+    try:
+        data = _get(Path(rel).as_posix())
+    except Exception:
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    _state[Path(rel).as_posix()] = dest.stat().st_mtime_ns        # so deleting it here deletes the saved copy too
+    return True
+
+
 def _loop():
     while True:
         time.sleep(max(3, config.SYNC_SECONDS))

@@ -7,3 +7,4 @@ __pycache__/
 *.pyc
 backend/ocr/templates/*_check.png
 *.log
+/public/
