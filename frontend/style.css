@@ -30,7 +30,7 @@
 html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--paper); color: var(--fg); font: 15px/1.5 var(--font); font-variant-numeric: tabular-nums;
   -webkit-tap-highlight-color: transparent; }
-.wrap { max-width: 1240px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+.wrap { max-width: 1240px; margin: 0 auto; padding-left: max(clamp(16px, 3.5vw, 48px), env(safe-area-inset-left)); padding-right: max(clamp(16px, 3.5vw, 48px), env(safe-area-inset-right)); }
 a { color: var(--green); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 a:hover { text-decoration-thickness: 2px; }
 h1 { font-size: 28px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 4px; text-wrap: balance; }

@@ -140,7 +140,7 @@ const targets = () => ME?.post_targets || { board: false, depts: [], wcs: [] };
 const canPost = () => targets().board || targets().depts.length > 0 || (targets().wcs || []).length > 0;
 function audienceOptions(withMe) {
   const t = targets();
-  return `${withMe ? `<option value="me">Just me</option>` : ""}${t.board ? `<option value="board">The whole board</option>` : ""}${t.depts.length ? `<optgroup label="A department">${t.depts.map(d => `<option value="dept:${esc(d)}">${esc(d)}</option>`).join("")}</optgroup>` : ""}${(t.wcs || []).length ? `<optgroup label="A working committee">${t.wcs.map(d => `<option value="wc:${esc(d)}">${esc(d)}</option>`).join("")}</optgroup>` : ""}`;
+  return `${withMe ? `<option value="me">Just me</option>` : ""}${t.board ? `<option value="board">The whole board</option>` : ""}${t.depts.length ? `<optgroup label="A standing comm">${t.depts.map(d => `<option value="dept:${esc(d)}">${esc(d)}</option>`).join("")}</optgroup>` : ""}${(t.wcs || []).length ? `<optgroup label="A working comm">${t.wcs.map(d => `<option value="wc:${esc(d)}">${esc(d)}</option>`).join("")}</optgroup>` : ""}`;
 }
 const audience = v => v.startsWith("dept:") ? { scope: "dept", dept: v.slice(5) } : v.startsWith("wc:") ? { scope: "wc", dept: v.slice(3) } : { scope: v, dept: "" };
 const newsTag = n => n.scope === "dept" || n.scope === "wc" ? ` <span class="small muted">· ${esc(n.dept)}</span>` : "";
@@ -207,7 +207,7 @@ async function pageCalendar(el) {
       <label>Note (optional)<input id="e-n" maxlength="500" placeholder="Where, what to bring…"></label>
       <label>Who can see it<select id="e-s">${audienceOptions(true)}</select></label>
       ${targets().board ? `<label class="check sub" id="e-pw" hidden><input type="checkbox" id="e-p" checked> Show to people who aren't signed in</label>` : ""}
-      ${!canPost() ? `<p class="small muted">Ask an exco member to put you in a department to share events with it.</p>` : ""}
+      ${!canPost() ? `<p class="small muted">Ask an exco member to put you in a standing comm to share events with it.</p>` : ""}
       <div id="e-err"></div><div><button class="primary">Add event</button></div></form>`;
     dlg.showModal(); $("#e-t").focus();
     $("#c-x").onclick = close;
@@ -298,7 +298,7 @@ async function pageDash(el) {
     (d.my_slips || []).length ? `<div class="list">${d.my_slips.map(b => `<a class="item" href="#booking/${b.id}"><span>${who(b)}<br><span class="small muted">${esc(b.offence || b.type)}${b.status === "Rejected" && b.notes ? ` · <span class="danger">${esc(b.notes)}</span>` : ""}</span></span>${bst(b.status)}</a>`).join("")}</div>`
     : `<p class="muted">No slips in the last three weeks.</p>`}</section>` : "";
   el.innerHTML = `
-  <section class="dash-head"><h1>Hi, ${esc(first)}</h1><p class="muted">${dateLine}</p>${ME.dept || ME.wc ? `<p class="small muted">${[ME.dept, ME.wc ? `${ME.wc}${ME.wc_head ? " (head)" : ""}` : ""].filter(Boolean).map(esc).join(" · ")}</p>` : ""}</section>
+  <section class="dash-head"><h1>Hi, ${esc(first)}</h1><p class="muted">${dateLine}</p>${ME.dept || ME.wc ? `<p class="small muted">${[ME.dept, ME.wc ? `${ME.wc}` : ""].filter(Boolean).map(esc).join(" · ")}</p>` : ""}</section>
   ${isPrefect() ? `<div class="actions">
     <a class="action" href="#book">${icon("book")}<span class="t"><b>Submit a booking</b></span></a>
     <a class="action warn" href="#vwts">${icon("warn")}<span class="t"><b>Log a warning</b></span></a>
@@ -820,18 +820,17 @@ async function pageAdmin(el) {
   if (AD_TAB === "users") {
     const d = await api("/api/admin/users");
     const roles = ROLE_INFO.filter(([r]) => r !== "teacher" || hasPower() || d.users.some(u => u.role === "teacher"));
-    const dopts = u => `<option value="">No department</option>` + d.depts.map(x => `<option ${x === u.dept ? "selected" : ""}>${esc(x)}</option>`).join("");
+    const dopts = u => `<option value="">No standing comm</option>` + d.depts.map(x => `<option ${x === u.dept ? "selected" : ""}>${esc(x)}</option>`).join("");
     ab.innerHTML = `<div class="ulayout"><div class="umain"><div class="ubar"><input id="uq" type="search" placeholder="Search name, email or class" aria-label="Search logins" value="${esc(UQ.q)}">
-        <select id="ud" aria-label="Department"><option value="">All departments</option><option value="-">No department</option>${d.depts.map(x => `<option ${x === UQ.dept ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
-        ${d.wcs.length ? `<select id="uw" aria-label="Working committee"><option value="">All working committees</option><option value="-" ${UQ.wc === "-" ? "selected" : ""}>No working committee</option>${d.wcs.map(x => `<option value="${esc(x.name)}" ${x.name === UQ.wc ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select>` : ""}
+        <select id="ud" aria-label="Standing comm"><option value="">All standing comms</option><option value="-">No standing comm</option>${d.depts.map(x => `<option ${x === UQ.dept ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
+        ${d.wcs.length ? `<select id="uw" aria-label="Working comm"><option value="">All working comms</option><option value="-" ${UQ.wc === "-" ? "selected" : ""}>No working comm</option>${d.wcs.map(x => `<option value="${esc(x.name)}" ${x.name === UQ.wc ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select>` : ""}
         <select id="us" aria-label="Status"><option value="active" ${UQ.st === "active" ? "selected" : ""}>Active</option><option value="off" ${UQ.st === "off" ? "selected" : ""}>Deactivated</option><option value="" ${UQ.st === "" ? "selected" : ""}>Everyone</option></select></div>
       <div class="chips" id="uc"></div><div id="ut"></div></div>
       <aside class="uside"><form id="uf" class="form"><div class="full"><h2>Add a login</h2></div><label class="full">Email<input id="u-e" type="email" required></label><label class="full">Full name (as on the roster)<input id="u-n" required></label>
       <label>Role<select id="u-r">${roles.filter(([r]) => hasPower() || r !== "teacher").map(([r, n]) => `<option value="${r}" ${r === "prefect" ? "selected" : ""}>${n}</option>`).join("")}</select></label><label class="u-cr">Class<input id="u-c"></label><label class="u-cr">Reg no.<input id="u-g" inputmode="numeric"></label>
-      <label>Department<select id="u-d">${dopts({})}</select></label><label>Position<input id="u-p" placeholder="Chair, Secretary…"></label>
+      <label>Standing comm<select id="u-d">${dopts({})}</select></label><label>Position<input id="u-p" placeholder="SC Chair, WC Sec…"></label>
       <div class="full" id="ures"></div><div class="full"><button class="primary">Add login</button></div>
-      <div class="full"><h2>Working committees</h2><p class="small muted">Upload the allocation CSV (columns name, working_committee, head) or the workbook. This replaces everyone's working committee. Names are matched to logins even with spelling slips.</p><input type="file" id="uwc" accept=".csv,.xlsx"><div id="uwr"></div></div>
-      <div class="full"><h2>Add many at once</h2><p class="small muted">A CSV with the columns <span class="mono">email,name,role</span> and, if you like, <span class="mono">class,reg,dept,position</span>. People who already have a login are skipped.</p><input type="file" id="ui" accept=".csv"><div id="uir"></div></div></form></aside></div>`;
+            <div class="full"><h2>Add many at once</h2><p class="small muted">A CSV with the columns <span class="mono">email,name,role</span> and, if you like, <span class="mono">class,reg,dept,position</span>. People who already have a login are skipped.</p><input type="file" id="ui" accept=".csv"><div id="uir"></div></div></form></aside></div>`;
     const showPw = (where, pw) => { where.innerHTML = `<div class="note ok">Temporary password: <b class="mono">${esc(pw)}</b><br><span class="small">Shown only once. Hand it over privately; they must change it at first sign-in.</span></div>`; };
     const fits = u => (!UQ.role || u.role === UQ.role) && (!UQ.dept || (UQ.dept === "-" ? !u.dept : u.dept === UQ.dept)) && (!UQ.wc || (UQ.wc === "-" ? !u.wc : u.wc === UQ.wc)) && (UQ.st === "" || (UQ.st === "active") === !!u.active)
       && (!UQ.q || [u.name, u.email, u.class, u.position].some(x => (x || "").toLowerCase().includes(UQ.q.toLowerCase())));
@@ -845,11 +844,11 @@ async function pageAdmin(el) {
       const PER = 25, pages = Math.max(1, Math.ceil(rows.length / PER)); UQ.page = Math.min(UQ.page, pages - 1);
       const th = (k, t) => `<th><button type="button" class="sort ${UQ.sort === k ? "on" : ""}" data-sort="${k}">${t}${UQ.sort === k ? (UQ.dir > 0 ? " ▲" : " ▼") : ""}</button></th>`;
       const roleOpts = u => ROLE_INFO.filter(([r]) => hasPower() || r !== "teacher" || u.role === "teacher").map(([r, n]) => `<option value="${r}" ${r === u.role ? "selected" : ""}>${n}</option>`).join("");
-      const deptOpts = u => `<option value="">No department</option>` + d.depts.map(x => `<option ${x === u.dept ? "selected" : ""}>${esc(x)}</option>`).join("");
-      const line = u => `<tr class="urow ${UQ.open === u.id ? "open" : ""} ${u.active ? "" : "off"}" data-u="${u.id}" tabindex="0"><td><b>${esc(u.name)}</b>${u.admin ? ` <span class="tag">admin</span>` : ""}<br><span class="small muted">${esc(u.email)}</span></td><td>${esc(u.class || "")}${u.reg ? ` <span class="small muted">${u.reg}</span>` : ""}</td><td>${esc(roleName(u.role))}</td><td>${esc(u.dept || "")}</td><td>${esc(u.wc || "")}${u.wc_head ? ` <span class="tag">head</span>` : ""}</td><td>${esc(u.position || "")}</td><td>${u.active ? "" : `<span class="small muted">Deactivated</span>`}</td></tr>`
-        + (UQ.open === u.id ? `<tr class="uedit"><td colspan="7"><div class="row wrap"><label>Role<select data-f="role">${roleOpts(u)}</select></label><label>Department<select data-f="dept">${deptOpts(u)}</select></label><label>Working committee<select data-f="wc"><option value="">None</option>${d.wcs.map(x => `<option value="${esc(x.name)}" ${x.name === u.wc ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>${u.wc ? `<label class="chk"><input type="checkbox" data-f="wc_head" ${u.wc_head ? "checked" : ""}> Head of it</label>` : ""}<label>Position<input data-f="position" value="${esc(u.position || "")}" maxlength="60"></label></div>
+      const deptOpts = u => `<option value="">No standing comm</option>` + d.depts.map(x => `<option ${x === u.dept ? "selected" : ""}>${esc(x)}</option>`).join("");
+      const line = u => `<tr class="urow ${UQ.open === u.id ? "open" : ""} ${u.active ? "" : "off"}" data-u="${u.id}" tabindex="0"><td><b>${esc(u.name)}</b>${u.admin ? ` <span class="tag">admin</span>` : ""}<br><span class="small muted">${esc(u.email)}</span></td><td>${esc(u.class || "")}${u.reg ? ` <span class="small muted">${u.reg}</span>` : ""}</td><td>${esc(roleName(u.role))}</td><td>${esc(u.dept || "")}</td><td>${esc(u.wc || "")}</td><td>${esc(u.position || "")}</td><td>${u.active ? "" : `<span class="small muted">Deactivated</span>`}</td></tr>`
+        + (UQ.open === u.id ? `<tr class="uedit"><td colspan="7"><div class="row wrap"><label>Role<select data-f="role">${roleOpts(u)}</select></label><label>Standing comm<select data-f="dept">${deptOpts(u)}</select></label><label>Working comm<select data-f="wc"><option value="">None</option>${d.wcs.map(x => `<option value="${esc(x.name)}" ${x.name === u.wc ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label><label>Position<input data-f="position" value="${esc(u.position || "")}" maxlength="60"></label></div>
           <div class="row wrap small">${hasPower() && u.role !== "teacher" ? `<button type="button" class="link" data-adm="${u.admin ? 0 : 1}">${u.admin ? "Remove admin" : "Make admin"}</button>` : ""}<button type="button" class="link" data-reset="1">Reset password</button>${u.id !== ME.id ? `<button type="button" class="link ${u.active ? "danger" : ""}" data-act="${u.active ? 0 : 1}">${u.active ? "Deactivate" : "Reactivate"}</button>` : ""}<span id="upw"></span></div></td></tr>` : "");
-      $("#ut").innerHTML = `<div class="small muted ucount">${rows.length} of ${d.users.length} logins</div><div class="tablewrap"><table class="utable"><thead><tr>${th("name", "Name")}${th("cls", "Class")}${th("role", "Role")}${th("dept", "Department")}${th("wc", "Working comm")}${th("pos", "Position")}${th("st", "Status")}</tr></thead><tbody>${rows.slice(UQ.page * PER, UQ.page * PER + PER).map(line).join("") || `<tr><td colspan="7" class="muted">Nobody matches.</td></tr>`}</tbody></table></div>
+      $("#ut").innerHTML = `<div class="small muted ucount">${rows.length} of ${d.users.length} logins</div><div class="tablewrap"><table class="utable"><thead><tr>${th("name", "Name")}${th("cls", "Class")}${th("role", "Role")}${th("dept", "Standing comm")}${th("wc", "Working comm")}${th("pos", "Position")}${th("st", "Status")}</tr></thead><tbody>${rows.slice(UQ.page * PER, UQ.page * PER + PER).map(line).join("") || `<tr><td colspan="7" class="muted">Nobody matches.</td></tr>`}</tbody></table></div>
         ${pages > 1 ? `<div class="row between upager"><button type="button" data-pg="-1" ${UQ.page ? "" : "disabled"}>← Previous</button><span class="small muted">Page ${UQ.page + 1} of ${pages}</span><button type="button" data-pg="1" ${UQ.page < pages - 1 ? "" : "disabled"}>Next →</button></div>` : ""}`;
       $$("#uc [data-r]").forEach(b => b.onclick = () => { UQ.role = b.dataset.r; UQ.page = 0; drawTable(); });
       $$("#ut [data-sort]").forEach(b => b.onclick = () => { UQ.dir = UQ.sort === b.dataset.sort ? -UQ.dir : 1; UQ.sort = b.dataset.sort; drawTable(); });
@@ -859,8 +858,8 @@ async function pageAdmin(el) {
       const u = d.users.find(x => x.id === UQ.open); if (!u) return;
       const row = $("#ut .uedit");
       $$("[data-f]", row).forEach(el => el.onchange = async () => {
-        const f = el.dataset.f, v = el.type === "checkbox" ? el.checked : el.value;
-        try { await patchUser(u.id, { [f]: v }, f === "role" ? "Role changed" : f === "dept" ? "Department changed" : "Saved"); u[f] = f === "wc_head" ? (v ? 1 : 0) : (v || null); if (f === "wc") u.wc_head = 0; drawTable(); }
+        const f = el.dataset.f, v = el.value;
+        try { await patchUser(u.id, { [f]: v }, f === "role" ? "Role changed" : f === "dept" ? "Standing comm changed" : "Saved"); u[f] = v || null; drawTable(); }
         catch (err) { toast(err.message); drawTable(); }
       });
       $("[data-adm]", row) && ($("[data-adm]", row).onclick = async e => { try { const on = e.target.dataset.adm === "1"; await patchUser(u.id, { admin: on }, on ? "Now an admin" : "Admin removed"); u.admin = on; drawTable(); } catch (err) { toast(err.message); } });
@@ -875,17 +874,6 @@ async function pageAdmin(el) {
     const crToggle = () => $$(".u-cr", ab).forEach(l => { l.hidden = $("#u-r").value === "teacher"; });
     $("#u-r").onchange = crToggle; crToggle();
     $("#uf").onsubmit = async e => { e.preventDefault(); try { const r = await api("/api/admin/users", { method: "POST", json: { email: $("#u-e").value, name: $("#u-n").value, role: $("#u-r").value, class: $("#u-c").value, reg: $("#u-g").value, dept: $("#u-d").value, position: $("#u-p").value } }); showPw($("#ures"), r.temporary_password); $("#uf").reset(); } catch (err) { $("#ures").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; } };
-    $("#uwc").onchange = async e => {
-      const f = e.target.files[0]; if (!f) return;
-      const fd = new FormData(); fd.append("file", f);
-      try { const r = await api("/api/admin/wc", { method: "POST", body: fd });
-        $("#uwr").innerHTML = `<div class="note ok">${r.committees.map(c => `${esc(c.name)}${c.head ? ` (${esc(c.head)})` : ""}: ${c.members} of ${c.of}`).join("<br>")}</div>`
-          + (r.unmatched.length ? `<details open><summary class="small">No login found for ${r.unmatched.length}</summary><div class="small">${r.unmatched.map(x => `${esc(x.name)} <span class="muted">(${esc(x.committee)})</span>`).join("<br>")}</div></details>` : "")
-          + (r.heads_unclear.length ? `<div class="note">Couldn't tell who the head is for: ${r.heads_unclear.map(x => esc(x.committee) + " (" + esc(x.head) + ")").join(", ")}. Set it from the person's row.</div>` : "");
-        CACHE.clear(); CVER++;
-      } catch (err) { $("#uwr").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; }
-      e.target.value = "";
-    };
     $("#ui").onchange = async e => {
       const f = e.target.files[0]; if (!f) return;
       const fd = new FormData(); fd.append("file", f);

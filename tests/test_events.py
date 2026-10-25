@@ -194,7 +194,7 @@ assert got == {"2027 Orientation": 3, "2027 Prefects' Camp": 1}, rep           #
 assert [x["name"] for x in rep["unmatched"]] == ["Nobody Atall"]
 users = {u["email"]: u for u in T.get("/api/admin/users").json()["users"]}
 assert users["a@x.sg"]["wc"] == "2027 Orientation" and users["e@x.sg"]["wc"] == "2027 Orientation" and users["c@x.sg"]["wc"] == "2027 Prefects' Camp"
-assert users["d@x.sg"]["wc"] == "2027 Orientation" and users["d@x.sg"]["wc_head"] == 1      # the head, found by first name
+assert users["d@x.sg"]["wc"] == "2027 Orientation" and users["d@x.sg"]["position"] == "WC Chair"      # the head, found by first name
 assert any(x["head"] == "Vedant" for x in rep["heads_unclear"])
 auth.forget_users()
 assert A.post("/api/news", json={"title": "wc news", "scope": "wc", "dept": "2027 Orientation"}, headers=H).status_code == 403   # a plain member can't post
@@ -211,7 +211,7 @@ assert titles(T) == ["orientation news"]
 # set by hand
 uid = users["f@x.sg"]["id"]
 assert T.patch("/api/admin/users/" + uid, json={"wc": "2027 Prefects' Camp"}, headers=H).status_code == 200
-assert T.patch("/api/admin/users/" + uid, json={"wc_head": True}, headers=H).status_code == 200
+assert T.patch("/api/admin/users/" + uid, json={"position": "SC Chair, WC Sec"}, headers=H).status_code == 200
 auth.forget_users()
 assert login("f@x.sg").get("/api/me").json()["user"]["post_targets"]["wcs"] == ["2027 Prefects' Camp"]
 print("ok")

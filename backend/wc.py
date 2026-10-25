@@ -77,7 +77,7 @@ def apply(con, committees: list[dict]) -> dict:
     """Replace the working committees and everyone's membership with this allocation. Names are matched to logins the way
     slip names are: spelling slips and word order don't matter. Returns what matched and what didn't."""
     users = db.rows(con.execute("SELECT id, name FROM users WHERE active = 1 AND role != 'teacher'"))
-    con.execute("UPDATE users SET wc = NULL, wc_head = 0")
+    con.execute("UPDATE users SET wc = NULL")
     con.execute("DELETE FROM working_committees")
     report = {"committees": [], "unmatched": [], "heads_unclear": []}
     for c in committees:
@@ -95,7 +95,11 @@ def apply(con, committees: list[dict]) -> dict:
         if c["head"]:
             h = _find_head(member_users, c["head"]) or _find_head(users, c["head"])
             if h:
-                con.execute("UPDATE users SET wc = ?, wc_head = 1 WHERE id = ?", (c["name"], h["id"]))
+                row = db.one(con.execute("SELECT position FROM users WHERE id = ?", (h["id"],)))
+                pos = (row or {}).get("position") or ""
+                if not re.search(r"\bwc\s*(chair|sec)", pos.lower()):         # the head is written into their position, which is what gives them the right to post
+                    pos = (pos + ", " if pos else "") + "WC Chair"
+                con.execute("UPDATE users SET wc = ?, position = ? WHERE id = ?", (c["name"], pos, h["id"]))
             else:
                 report["heads_unclear"].append({"head": c["head"], "committee": c["name"]})
         report["committees"].append({"name": c["name"], "head": c["head"], "members": done, "of": len(c["members"])})

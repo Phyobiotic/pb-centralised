@@ -753,7 +753,7 @@ async def import_roster(request: Request):
 @require(*MANAGERS)
 async def users_list(request: Request):
     with db.tx() as con:
-        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, dept, position, active, admin, wc, wc_head FROM users ORDER BY role, name")), "depts": list(auth.DEPTS),
+        return JSONResponse({"users": db.rows(con.execute("SELECT id, email, name, role, class, reg, dept, position, active, admin, wc FROM users ORDER BY role, name")), "depts": list(auth.DEPTS),
                              "wcs": db.rows(con.execute("SELECT name, head FROM working_committees ORDER BY name"))})
 
 
@@ -880,14 +880,9 @@ async def users_update(request: Request):
         if "wc" in b:
             name = s(b["wc"], 80)
             if name and not con.execute("SELECT 1 FROM working_committees WHERE name = ?", (name,)).fetchone():
-                return err("That working committee doesn't exist. Import the allocation sheet first.")
+                return err("That working comm doesn't exist. Import the allocation sheet first.")
             auth.forget_users()
-            con.execute("UPDATE users SET wc = ?, wc_head = 0 WHERE id = ?", (name or None, uid))
-        if "wc_head" in b:
-            if not (u.get("wc") or b.get("wc")):
-                return err("Put them in a working committee first.")
-            auth.forget_users()
-            con.execute("UPDATE users SET wc_head = ? WHERE id = ?", (1 if b["wc_head"] else 0, uid))
+            con.execute("UPDATE users SET wc = ? WHERE id = ?", (name or None, uid))
         if "active" in b:
             if uid == actor["id"]:
                 return err("You can't deactivate your own account.")
@@ -982,9 +977,9 @@ async def news_create(request: Request):
     if scope == "board" and not tg["board"]:
         return err("Only exco and teachers can post to the whole board.", 403)
     if scope == "dept" and dept not in tg["depts"]:
-        return err("You can't post to that department.", 403)
+        return err("You can't post to that standing comm.", 403)
     if scope == "wc" and dept not in tg["wcs"]:
-        return err("You can't post to that working committee.", 403)
+        return err("You can't post to that working comm. Only its chair and secretary can: put \"WC Chair\" or \"WC Sec\" in their position.", 403)
     with db.tx() as con:
         con.execute("INSERT INTO news(id, date, title, body, owner_id, dept, scope) VALUES (?,?,?,?,?,?,?)",
                     (db.new_id(), date.today().isoformat(), s(b.get("title"), 200), s(b.get("body"), 3000), u["id"], dept if scope in ("dept", "wc") else None, scope))
@@ -1013,9 +1008,9 @@ async def events_create(request: Request):
     if scope == "board" and not tg["board"]:
         return err("Only exco and teachers can add events for the whole board.", 403)
     if scope == "dept" and dept not in tg["depts"]:
-        return err("You can't post to that department." if tg["depts"] else "Your account isn't in a department yet. Ask an exco member to set it in Admin.", 403)
+        return err("You can't post to that standing comm." if tg["depts"] else "Your account isn't in a standing comm yet. Ask an exco member to set it in Admin.", 403)
     if scope == "wc" and dept not in tg["wcs"]:
-        return err("You can't post to that working committee.", 403)
+        return err("You can't post to that working comm. Only its chair and secretary can: put \"WC Chair\" or \"WC Sec\" in their position.", 403)
     d, e, t = s(b.get("date"), 10), s(b.get("end_date"), 10), s(b.get("time"), 20)
     if not s(b.get("title")) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
         return err("Add a title and a date.")

@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 import time
 from functools import wraps
 
@@ -85,16 +86,21 @@ def wc_names() -> list:
     return list(_WCS["names"])
 
 
+def wc_lead(u: dict) -> bool:
+    """Chair or secretary of a working committee: it is written in their position, like "WC Chair" or "SC Sec, WC Sec"."""
+    return bool(re.search(r"\bwc\s*(chair|sec)", (u.get("position") or "").lower()))
+
+
 def post_targets(u: dict | None) -> dict:
     """Where this person may post an event or an announcement: the whole board, which departments, and which working committees.
-    A working committee's head posts to their own; exco and teachers to any."""
+    A working comm's chair or secretary (see wc_lead) posts to their own; exco and teachers to any."""
     if not u:
         return {"board": False, "depts": [], "wcs": []}
     if power(u) == "teacher":                        # teachers aren't in a department: any of them, or everyone
         return {"board": True, "depts": list(DEPTS), "wcs": wc_names()}
     if u["role"] == "exco":
         return {"board": True, "depts": list(branch_depts(u)), "wcs": wc_names()}
-    return {"board": False, "depts": [u["dept"]] if u.get("dept") else [], "wcs": [u["wc"]] if u.get("wc") and u.get("wc_head") else []}
+    return {"board": False, "depts": [u["dept"]] if u.get("dept") else [], "wcs": [u["wc"]] if u.get("wc") and wc_lead(u) else []}
 
 
 def visible_wcs(u: dict | None) -> list:
@@ -139,7 +145,7 @@ def current_user(request: Request) -> dict | None:
         u = dict(hit[1])
     else:
         with db.tx() as con:
-            u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active, admin, wc, wc_head FROM users WHERE id = ?", (uid,)))
+            u = db.one(con.execute("SELECT id, email, name, role, class, reg, dept, position, must_change_password, active, admin, wc FROM users WHERE id = ?", (uid,)))
         if u:
             _USERS[uid] = (time.time(), dict(u))
     if not u or not u["active"]:
