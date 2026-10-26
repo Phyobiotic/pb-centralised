@@ -163,11 +163,11 @@ function calRange(month) {
   const gridStart = addDays(month, -((first.getDay() + 6) % 7));            // weeks start on Monday
   const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
   const weeks = Math.ceil((((first.getDay() + 6) % 7) + last.getDate()) / 7);
-  return { first, gridStart, gridEnd: addDays(gridStart, weeks * 7 - 1) };
+  return { first, gridStart, weeks, gridEnd: addDays(gridStart, weeks * 7 - 1) };
 }
 async function pageCalendar(el) {
   if (!CAL_MONTH) CAL_MONTH = today().slice(0, 8) + "01";
-  const { first, gridStart, gridEnd } = calRange(CAL_MONTH);
+  const { first, gridStart, gridEnd, weeks } = calRange(CAL_MONTH);
   const d = await api(`/api/calendar?from=${gridStart}&to=${gridEnd}`);
   const can = !!ME, signed = !!ME && !isTeacher();      // everyone signed in can add events (for themselves, their department, or the board if exco)
   const mine = e => e.owner_id === ME.id || isManager();
@@ -762,17 +762,17 @@ async function pageStudent(el, id) {
 }
 
 /* ---------------- rosters ---------------- */
-let RO_TAB = "mine", RO_WEEK = 1, RO_DATE = "", RO_SYNC = true;
+let RO_TAB = "mine", RO_WEEK = 1, RO_DATE = "", RO_SYNC = true, RO_FROM = "", RO_TO = "";
 const localDay = () => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`; };
 async function pageRosters(el) {
   if (!RO_DATE) RO_DATE = localDay();
   const d = await api(isManager() ? `/api/rosters?date=${RO_DATE}` : "/api/rosters");
   if (d.can_mark && d.week && RO_SYNC) { RO_WEEK = d.week; RO_SYNC = false; }
-  const mark = !!d.can_mark && !["mine"].includes(RO_TAB), att = d.attendance || {}, weekend = d.weekday === "Saturday" || d.weekday === "Sunday";
+  const mark = !!d.can_mark && !["mine", "att"].includes(RO_TAB), att = d.attendance || {}, weekend = d.weekday === "Saturday" || d.weekday === "Sunday";
   const seg = (duty, name, on) => !mark || weekend ? "" : `<span class="att" data-duty="${esc(duty)}" data-name="${esc(name)}">${[["present", "P", "Present"], ["late", "L", "Late"], ["absent", "A", "Absent"]].map(([k, t, title]) => `<button type="button" class="${k}${on === k ? " on" : ""}" data-st="${k}" title="${title}" aria-label="${title}" aria-pressed="${on === k}">${t}</button>`).join("")}</span>`;
   const who = (duty, name) => mark && !weekend ? `<span class="who"><span>${esc(name)}</span>${seg(duty, name, att[`${duty}|${name}`])}</span>` : esc(name);
   const dateBar = mark && RO_TAB !== "mine" ? `<div class="attbar"><label>Attendance for<input type="date" id="ro-d" value="${esc(RO_DATE)}"></label><span class="small muted">${weekend ? "No duty on weekends." : `${esc(d.weekday)}${d.week ? `, week ${d.week}` : ""}. Tap P, L or A beside a name; tap again to clear.`}</span></div>` : "";
-  const tabs = [["mine", "My duties"], ["rs", "Morning duty"], ["pit", "PIT morning duty"], ["break", "Break duty"]];
+  const tabs = [["mine", "My duties"], ["rs", "Morning duty"], ["pit", "PIT morning duty"], ["break", "Break duty"], ...(isManager() ? [["att", "Attendance"]] : [])];
   const weeks = [...new Set(d.posts.map(p => p.week))].sort((a, b) => a - b);
   if (weeks.length && !weeks.includes(RO_WEEK)) RO_WEEK = weeks[0];
   const tbl = (head, rows) => rows.length ? `<div class="tablewrap"><table><thead><tr>${head.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` : `<p class="muted">Nothing here yet. A manager can import the roster spreadsheet in Admin.</p>`;
@@ -787,10 +787,21 @@ async function pageRosters(el) {
     html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(day === d.weekday ? `<span class="who"><span>${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span></span>${seg("break:" + x.slot, x.prefect_name, att[`break:${x.slot}|${x.prefect_name}`])}</span>` : `${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
       return `<h3>${day}</h3>` + tbl(["Time", "Prefects"], Object.entries(slots).sort().map(([s, n]) => [esc(s), n.join("<br>")])); }).join("") || tbl([], []);
     html = dateBar + html;
+  } else if (RO_TAB === "att") {
+    if (!RO_TO) { RO_TO = localDay(); const f = new Date(); f.setDate(f.getDate() - 30); RO_FROM = `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, "0")}-${String(f.getDate()).padStart(2, "0")}`; }
+    const a = await api(`/api/attendance?from=${RO_FROM}&to=${RO_TO}`);
+    const st = { present: "Present", late: "Late", absent: "Absent" };
+    html = `<div class="attbar"><label>From<input type="date" id="at-f" value="${esc(RO_FROM)}"></label><label>To<input type="date" id="at-t" value="${esc(RO_TO)}"></label>
+      <a class="btn" href="/api/attendance.csv?from=${RO_FROM}&to=${RO_TO}">Download CSV</a></div>`
+      + (a.log.length ? `<h3>By prefect</h3>` + tbl(["Prefect", "Present", "Late", "Absent"], a.people.map(p => [esc(p.prefect_name), p.present, p.late, p.absent]))
+        + `<h3>Every mark</h3>` + tbl(["Date", "Duty", "Prefect", "Status", "Marked by"], a.log.map(r => [esc(r.date), esc(r.duty_label), esc(r.prefect_name), `<span class="stat ${esc(r.status)}">${st[r.status] || ""}</span>`, esc(r.marked_by || "")]))
+        : `<p class="muted">No attendance marked between these dates. Mark it on the Morning duty and Break duty tabs.</p>`);
   }
   el.innerHTML = `<section class="rosters"><h1>Duty rosters</h1><div class="tabs">${tabs.map(([k, t]) => `<button data-t="${k}" class="${k === RO_TAB ? "on" : ""}">${t}</button>`).join("")}</div>${html}</section>`;
   $$("[data-t]").forEach(b => b.onclick = () => { RO_TAB = b.dataset.t; render(); });
   $("#wk") && ($("#wk").onchange = e => { RO_WEEK = +e.target.value; render(); });
+  const rng = () => { if ($("#at-f").value && $("#at-t").value) { RO_FROM = $("#at-f").value; RO_TO = $("#at-t").value; render(); } };
+  $("#at-f") && ($("#at-f").onchange = rng); $("#at-t") && ($("#at-t").onchange = rng);
   $("#ro-d") && ($("#ro-d").onchange = e => { if (e.target.value) { RO_DATE = e.target.value; RO_SYNC = true; render(); } });
   $$(".att button").forEach(b => b.onclick = async () => {
     const box = b.parentElement, was = box.querySelector(".on")?.dataset.st || "", st = was === b.dataset.st ? "" : b.dataset.st;

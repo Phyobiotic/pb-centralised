@@ -288,3 +288,19 @@ def test_exco_takes_duty_attendance():
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", ATT_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+def test_attendance_summary_and_csv():
+    script = ATT_SCRIPT.replace('print("ok")', """
+assert mark(E, "absent").status_code == 200
+r = E.get("/api/attendance?from=2026-11-01&to=2026-11-30").json()
+assert r["people"] == [{"prefect_name": "Prefect A", "present": 0, "late": 0, "absent": 1}] and r["log"][0]["duty_label"] == "RS morning duty", r
+assert A.get("/api/attendance").status_code == 403 and A.get("/api/attendance.csv").status_code == 403
+csv = E.get("/api/attendance.csv?from=2026-11-01&to=2026-11-30").text
+assert "Prefect A" in csv and "absent" in csv and "RS morning duty" in csv
+assert E.get("/api/attendance?from=bad&to=2026-11-30").status_code == 400
+print("ok")""")
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

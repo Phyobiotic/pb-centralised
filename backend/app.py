@@ -759,6 +759,55 @@ async def attendance_mark(request: Request):
     return JSONResponse({"ok": True})
 
 
+def _duty_label(key: str) -> str:
+    if key == "rs":
+        return "RS morning duty"
+    if key == "pit":
+        return "PIT morning duty"
+    if key.startswith("break:"):
+        return "Break duty " + key[6:]
+    return key
+
+
+def _att_rows(request: Request):
+    q = request.query_params
+    to = s(q.get("to"), 10) or date.today().isoformat()
+    frm = s(q.get("from"), 10) or (date.fromisoformat(to) - timedelta(days=30)).isoformat() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", to) else ""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", to) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", frm):
+        return None, None, None
+    with db.tx() as con:
+        rows = db.rows(con.execute("SELECT date, duty, prefect_name, status, marked_by FROM duty_attendance WHERE date >= ? AND date <= ? ORDER BY date DESC, duty, prefect_name", (frm, to)))
+    for r in rows:
+        r["duty_label"] = _duty_label(r["duty"])
+    return frm, to, rows
+
+
+@require(*MANAGERS)
+async def attendance_list(request: Request):
+    frm, to, rows = _att_rows(request)
+    if rows is None:
+        return err("Choose a start and end date.")
+    tally: dict = {}
+    for r in rows:
+        t = tally.setdefault(r["prefect_name"], {"prefect_name": r["prefect_name"], "present": 0, "late": 0, "absent": 0})
+        t[r["status"]] += 1
+    people = sorted(tally.values(), key=lambda t: (-t["absent"], -t["late"], t["prefect_name"]))
+    return JSONResponse({"from": frm, "to": to, "people": people, "log": rows})
+
+
+@require(*MANAGERS)
+async def attendance_csv(request: Request):
+    frm, to, rows = _att_rows(request)
+    if rows is None:
+        return err("Choose a start and end date.")
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Date", "Duty", "Prefect", "Status", "Marked by"])
+    for r in rows:
+        w.writerow([r["date"], r["duty_label"], r["prefect_name"], r["status"], r["marked_by"] or ""])
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="ripb-duty-attendance-{frm}-to-{to}.csv"'})
+
+
 # ---------------- management ----------------
 
 @require(*VWTS_ALL)   # the name list and warnings are Student Standards' own data
@@ -1257,6 +1306,8 @@ routes = [
     Route("/api/bookings/{bid}/photo/{side}", booking_photo),
     Route("/api/rosters", rosters),
     Route("/api/attendance", attendance_mark, methods=["POST"]),
+    Route("/api/attendance", attendance_list, methods=["GET"]),
+    Route("/api/attendance.csv", attendance_csv),
     Route("/api/admin/namelist", import_namelist, methods=["POST"]),
     Route("/api/admin/roster", import_roster, methods=["POST"]),
     Route("/api/admin/users", users_list),
