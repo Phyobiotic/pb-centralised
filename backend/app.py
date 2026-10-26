@@ -13,7 +13,7 @@ import logging
 import os
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -724,7 +724,39 @@ async def rosters(request: Request):
     mine = [{"when": f"Week {p['week']}", "duty": "RS morning duty" if p["kind"] == "rs" else "PIT morning duty", "where": p["location"]} for p in posts if mine_fn(p["prefect_name"])]
     mine += [{"when": f"Week {i['week']}", "duty": "Morning duty IC", "where": "All posts"} for i in ic if mine_fn(i["prefect_name"])]
     mine += [{"when": f"Every {x['day']}", "duty": f"Break duty {x['slot']}", "where": x["location"]} for x in brk if mine_fn(x["prefect_name"])]
-    return JSONResponse({"posts": posts, "break": brk, "ic": ic, "mine": mine})
+    out = {"posts": posts, "break": brk, "ic": ic, "mine": mine}
+    if auth.power(u) in MANAGERS:                       # exco and teachers take attendance
+        day = s(request.query_params.get("date"), 10)
+        try:
+            day = date.fromisoformat(day).isoformat()
+        except ValueError:
+            day = date.today().isoformat()
+        with db.tx() as con:
+            t0 = _term_start(con)
+            att = db.rows(con.execute("SELECT duty, prefect_name, status FROM duty_attendance WHERE date = ?", (day,)))
+        d0 = date.fromisoformat(day)
+        out.update({"can_mark": True, "date": day, "weekday": DAYS[d0.weekday()],
+                    "week": (d0 - t0).days // 7 + 1 if t0 and d0 >= t0 else None, "term_known": t0 is not None,
+                    "attendance": {f"{a['duty']}|{a['prefect_name']}": a["status"] for a in att}})
+    return JSONResponse(out)
+
+
+@require(*MANAGERS)
+async def attendance_mark(request: Request):
+    b = await body(request)
+    day, duty, who, st = s(b.get("date"), 10), s(b.get("duty"), 40), s(b.get("prefect_name"), 120), s(b.get("status"), 10)
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return err("Choose a date.")
+    if not duty or not who or st not in ("present", "late", "absent", ""):
+        return err("Choose a status for that prefect.")
+    with db.tx() as con:
+        con.execute("DELETE FROM duty_attendance WHERE date = ? AND duty = ? AND prefect_name = ?", (day, duty, who))
+        if st:
+            con.execute("INSERT INTO duty_attendance(date, duty, prefect_name, status, marked_by, marked_at) VALUES (?,?,?,?,?,?)",
+                        (day, duty, who, st, request.state.user["name"], datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    return JSONResponse({"ok": True})
 
 
 # ---------------- management ----------------
@@ -1224,6 +1256,7 @@ routes = [
     Route("/api/bookings/{bid}", booking_update, methods=["PATCH"]),
     Route("/api/bookings/{bid}/photo/{side}", booking_photo),
     Route("/api/rosters", rosters),
+    Route("/api/attendance", attendance_mark, methods=["POST"]),
     Route("/api/admin/namelist", import_namelist, methods=["POST"]),
     Route("/api/admin/roster", import_roster, methods=["POST"]),
     Route("/api/admin/users", users_list),

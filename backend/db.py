@@ -92,6 +92,10 @@ CREATE TABLE IF NOT EXISTS roster_break (
   day TEXT NOT NULL, slot TEXT NOT NULL, location TEXT NOT NULL, prefect_name TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS roster_ic (week INTEGER PRIMARY KEY, prefect_name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS duty_attendance (       -- exco marks who turned up for a duty on a date
+  date TEXT NOT NULL, duty TEXT NOT NULL, prefect_name TEXT NOT NULL, status TEXT NOT NULL,
+  marked_by TEXT, marked_at TEXT, PRIMARY KEY (date, duty, prefect_name)
+);
 CREATE TABLE IF NOT EXISTS events (
   id TEXT PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, note TEXT, public INTEGER NOT NULL DEFAULT 1,
   end_date TEXT, time TEXT,

@@ -762,26 +762,43 @@ async function pageStudent(el, id) {
 }
 
 /* ---------------- rosters ---------------- */
-let RO_TAB = "mine", RO_WEEK = 1;
+let RO_TAB = "mine", RO_WEEK = 1, RO_DATE = "", RO_SYNC = true;
+const localDay = () => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`; };
 async function pageRosters(el) {
-  const d = await api("/api/rosters");
-  const tabs = [["mine", "My duties"], ["rs", "Morning duty"], ["pit", "PIT morning duty"], ["break", "Break duty"], ["ic", "Duty IC"]];
+  if (!RO_DATE) RO_DATE = localDay();
+  const d = await api(isManager() ? `/api/rosters?date=${RO_DATE}` : "/api/rosters");
+  if (d.can_mark && d.week && RO_SYNC) { RO_WEEK = d.week; RO_SYNC = false; }
+  const mark = !!d.can_mark && !["mine"].includes(RO_TAB), att = d.attendance || {}, weekend = d.weekday === "Saturday" || d.weekday === "Sunday";
+  const seg = (duty, name, on) => !mark || weekend ? "" : `<span class="att" data-duty="${esc(duty)}" data-name="${esc(name)}">${[["present", "P", "Present"], ["late", "L", "Late"], ["absent", "A", "Absent"]].map(([k, t, title]) => `<button type="button" class="${k}${on === k ? " on" : ""}" data-st="${k}" title="${title}" aria-label="${title}" aria-pressed="${on === k}">${t}</button>`).join("")}</span>`;
+  const who = (duty, name) => mark && !weekend ? `<span class="who"><span>${esc(name)}</span>${seg(duty, name, att[`${duty}|${name}`])}</span>` : esc(name);
+  const dateBar = mark && RO_TAB !== "mine" ? `<div class="attbar"><label>Attendance for<input type="date" id="ro-d" value="${esc(RO_DATE)}"></label><span class="small muted">${weekend ? "No duty on weekends." : `${esc(d.weekday)}${d.week ? `, week ${d.week}` : ""}. Tap P, L or A beside a name; tap again to clear.`}</span></div>` : "";
+  const tabs = [["mine", "My duties"], ["rs", "Morning duty"], ["pit", "PIT morning duty"], ["break", "Break duty"]];
   const weeks = [...new Set(d.posts.map(p => p.week))].sort((a, b) => a - b);
   if (weeks.length && !weeks.includes(RO_WEEK)) RO_WEEK = weeks[0];
   const tbl = (head, rows) => rows.length ? `<div class="tablewrap"><table><thead><tr>${head.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` : `<p class="muted">Nothing here yet. A manager can import the roster spreadsheet in Admin.</p>`;
   let html = "";
   if (RO_TAB === "mine") html = d.mine.length ? tbl(["When", "Duty", "Where"], d.mine.map(m => [esc(m.when), esc(m.duty), esc(m.where)])) : (d.posts.length || d.break.length || d.ic.length ? `<p class="muted">You're not on this roster, or your name is spelt differently there than on your account (${esc(ME.name)}).</p>` : `<p class="muted">No roster has been loaded yet.${isManager() ? ` Import it in <a href="#admin">Admin</a> → Name list & rosters.` : " Ask an exco member to import it."}</p>`);
   else if (RO_TAB === "rs" || RO_TAB === "pit") {
-    const byLoc = {}; d.posts.filter(p => p.kind === RO_TAB && p.week === RO_WEEK).forEach(p => (byLoc[p.location] ||= []).push(esc(p.prefect_name)));
-    html = `<label id="wk-field">Week<select id="wk">${weeks.map(w => `<option ${w === RO_WEEK ? "selected" : ""}>${w}</option>`).join("")}</select></label>` + tbl(["Post", "Prefects"], Object.entries(byLoc).map(([l, n]) => [esc(l), n.join(", ")]));
+    const byLoc = {}; d.posts.filter(p => p.kind === RO_TAB && p.week === RO_WEEK).forEach(p => (byLoc[p.location] ||= []).push(who(RO_TAB, p.prefect_name)));
+    html = dateBar + `<label id="wk-field">Week<select id="wk">${weeks.map(w => `<option ${w === RO_WEEK ? "selected" : ""}>${w}</option>`).join("")}</select></label>` + tbl(["Post", "Prefects"], Object.entries(byLoc).map(([l, n]) => [esc(l), n.join(mark && !weekend ? "" : ", ")]));
+    if (mark && !weekend && d.week && d.week !== RO_WEEK) html = html.replace(/<span class="att"[\s\S]*?<\/span>/g, "") + `<p class="small muted">Showing week ${RO_WEEK}; ${esc(RO_DATE)} is in week ${d.week}, so attendance is hidden here.</p>`;
   } else if (RO_TAB === "break") {
     const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
-    html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(`${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
+    html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(day === d.weekday ? `<span class="who"><span>${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span></span>${seg("break:" + x.slot, x.prefect_name, att[`break:${x.slot}|${x.prefect_name}`])}</span>` : `${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
       return `<h3>${day}</h3>` + tbl(["Time", "Prefects"], Object.entries(slots).sort().map(([s, n]) => [esc(s), n.join("<br>")])); }).join("") || tbl([], []);
-  } else html = tbl(["Week", "Morning duty IC"], d.ic.map(i => [esc(i.week), esc(i.prefect_name)]));
+    html = dateBar + html;
+  }
   el.innerHTML = `<section class="rosters"><h1>Duty rosters</h1><div class="tabs">${tabs.map(([k, t]) => `<button data-t="${k}" class="${k === RO_TAB ? "on" : ""}">${t}</button>`).join("")}</div>${html}</section>`;
   $$("[data-t]").forEach(b => b.onclick = () => { RO_TAB = b.dataset.t; render(); });
   $("#wk") && ($("#wk").onchange = e => { RO_WEEK = +e.target.value; render(); });
+  $("#ro-d") && ($("#ro-d").onchange = e => { if (e.target.value) { RO_DATE = e.target.value; RO_SYNC = true; render(); } });
+  $$(".att button").forEach(b => b.onclick = async () => {
+    const box = b.parentElement, was = box.querySelector(".on")?.dataset.st || "", st = was === b.dataset.st ? "" : b.dataset.st;
+    const paint = v => box.querySelectorAll("button").forEach(x => { x.classList.toggle("on", x.dataset.st === v); x.setAttribute("aria-pressed", x.dataset.st === v); });
+    paint(st);                                                   // answer at once; undo if the server says no
+    try { await api("/api/attendance", { method: "POST", json: { date: RO_DATE, duty: box.dataset.duty, prefect_name: box.dataset.name, status: st } }); }
+    catch (e) { paint(was); toast(e.message || "Couldn't save that"); }
+  });
 }
 
 /* ---------------- admin ---------------- */

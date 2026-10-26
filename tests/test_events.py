@@ -254,3 +254,37 @@ def test_read_cache_is_per_person_and_cleared_by_writes():
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", CACHE_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+ATT_SCRIPT = r'''
+from starlette.testclient import TestClient
+from backend import cli, db
+from backend.app import app
+db.init()
+for em, nm, role in (("a@x.sg", "Prefect A", "prefect"), ("e@x.sg", "Exco E", "exco")):
+    cli.create_user(em, nm, role, password="password-123456", quiet=True)
+H = {"Origin": "http://testserver"}
+def login(em):
+    c = TestClient(app, base_url="http://testserver"); assert c.post("/api/login", json={"email": em, "password": "password-123456"}, headers=H).status_code == 200; return c
+A, E = login("a@x.sg"), login("e@x.sg")
+with db.tx() as con:
+    con.execute("INSERT INTO roster_posts(kind,week,location,prefect_name) VALUES ('rs',1,'Main Gate','Prefect A')")
+mark = lambda c, st: c.post("/api/attendance", json={"date": "2026-11-02", "duty": "rs", "prefect_name": "Prefect A", "status": st}, headers=H)
+assert mark(A, "present").status_code == 403                           # a prefect can't mark
+assert "attendance" not in A.get("/api/rosters?date=2026-11-02").json()
+assert mark(E, "late").status_code == 200
+got = E.get("/api/rosters?date=2026-11-02").json()
+assert got["can_mark"] and got["weekday"] == "Monday" and got["attendance"] == {"rs|Prefect A": "late"}, got
+assert mark(E, "present").status_code == 200 and E.get("/api/rosters?date=2026-11-02").json()["attendance"] == {"rs|Prefect A": "present"}
+assert mark(E, "nonsense").status_code == 400
+assert mark(E, "").status_code == 200 and E.get("/api/rosters?date=2026-11-02").json()["attendance"] == {}   # cleared
+assert E.get("/api/rosters?date=2026-11-03").json()["attendance"] == {}
+print("ok")
+'''
+
+
+def test_exco_takes_duty_attendance():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", ATT_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

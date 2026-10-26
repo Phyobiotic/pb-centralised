@@ -324,7 +324,7 @@ dialog h2 { font-size: 17px; }
 .g-inline { flex-direction: row !important; align-items: center; gap: 8px !important; font-size: 13px; }
 .g-inline select { width: auto; padding: 5px 8px; font-size: 13.5px; }
 .grid-bar .g-csv { margin-left: auto; font-size: 13px; padding: 6px 12px; }
-.grid-scroll { overflow: auto; max-height: calc(100vh - 250px); border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); }
+.grid-scroll { overflow: auto; margin-top: 12px; max-height: calc(100vh - 250px); border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); }
 table.grid { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13.5px; }
 .grid th, .grid td { padding: 6px 10px; border-bottom: 1px solid var(--rule); border-right: 1px solid color-mix(in srgb, var(--rule) 60%, transparent); white-space: nowrap; text-align: left; }
 .grid th:last-child, .grid td:last-child { border-right: 0; }
@@ -390,7 +390,7 @@ fieldset.scope legend { padding: 0; margin-bottom: 4px; font-size: 13px; color: 
 .utable .uedit label { font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
 .tag { font-size: 11px; border: 1px solid currentColor; border-radius: 4px; padding: 0 5px; opacity: .7; }
 .upager { margin-top: 10px; }
-#ab > .ulayout { margin-top: 16px; }
+#ab > .ulayout, #ab > .cols { margin-top: 16px; }
 .ulayout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 30px; align-items: start; }
 .uside { position: sticky; top: 16px; border: 1px solid var(--rule); border-radius: 8px; padding: 16px; }
 .uside .form { grid-template-columns: 1fr; }
@@ -486,3 +486,18 @@ dialog h2 { font-size: 19px; letter-spacing: -0.018em; }
   .tablewrap, .uside, dialog { box-shadow: none; border: 1px solid var(--fg); }
 }
 @supports not (backdrop-filter: blur(1px)) { .top { background: var(--paper); } dialog { background: var(--paper); } }
+
+/* duty attendance (exco): P / L / A beside each name */
+.attbar { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-bottom: 12px; }
+.attbar label { flex-direction: row; align-items: center; gap: 8px; }
+.attbar input[type=date] { width: auto; }
+.who { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 0; }
+.att { display: inline-flex; flex: none; border: 1px solid var(--input); border-radius: 8px; overflow: hidden; }
+.att button { border: 0; border-radius: 0; padding: 3px 11px; min-width: 34px; font-size: 13px; font-weight: 600; color: var(--muted); background: transparent; }
+.att button + button { border-left: 1px solid var(--input); }
+.att button:hover { background: var(--fill); border-color: var(--input); color: var(--fg); }
+.att button.present.on { background: var(--green); color: var(--on-green); }
+.att button.late.on { background: var(--gold); color: #fff; }
+.att button.absent.on { background: var(--red); color: #fff; }
+@media (prefers-color-scheme: dark) { .att button.late.on, .att button.absent.on { color: #1a1206; } }
+.who > span:first-child { font-weight: 400; }
