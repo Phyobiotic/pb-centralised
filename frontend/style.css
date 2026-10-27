@@ -953,3 +953,8 @@ label.check.sub:has(> .chk2) { margin-left: 0; font-size: 14px; color: var(--fg)
   body.collapsed #nav a.brand { padding: 0; justify-content: center; width: 100%; }
   body.collapsed #nav-toggle { margin: 0 auto; }
 }
+
+/* pages start a little way down from the top of the window instead of hugging it */
+@media (min-width: 900px) {
+  body.side main.wrap:not(:has(> .dash-head)) { padding-top: clamp(36px, 7vh, 72px); }
+}
