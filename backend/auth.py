@@ -91,6 +91,11 @@ def wc_lead(u: dict) -> bool:
     return bool(re.search(r"\bwc\s*(chair|sec)", (u.get("position") or "").lower()))
 
 
+def sc_lead(u: dict) -> bool:
+    """Chair or secretary of a standing comm (the department in their profile): "SC Chair" or "SC Sec" in their position."""
+    return bool(re.search(r"\bsc\s*(chair|sec)", (u.get("position") or "").lower()))
+
+
 def post_targets(u: dict | None) -> dict:
     """Where this person may post an event or an announcement: the whole board, which departments, and which working committees.
     A working comm's chair or secretary (see wc_lead) posts to their own; exco and teachers to any."""

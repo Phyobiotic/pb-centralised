@@ -299,9 +299,9 @@ assert A.get("/api/attendance").status_code == 403 and A.get("/api/attendance.cs
 csv = E.get("/api/attendance.csv?from=2026-11-01&to=2026-11-30").text
 assert "Prefect A" in csv and "absent" in csv and "RS morning duty" in csv
 assert E.get("/api/attendance?from=bad&to=2026-11-30").status_code == 400
-assert mark(E, "absent_valid").status_code == 200 and E.post("/api/attendance", json={"date": "2026-11-02", "duty": "pit-flag", "prefect_name": "Prefect A", "status": "late"}, headers=H).status_code == 200
+assert mark(E, "absent_valid").status_code == 200 and E.post("/api/attendance", json={"date": "2026-11-02", "duty": "flag", "prefect_name": "Prefect A", "status": "late"}, headers=H).status_code == 200
 r = E.get("/api/attendance?from=2026-11-01&to=2026-11-30").json()
-assert r["people"][0]["valid"] == 1 and r["people"][0]["absent"] == 0 and r["people"][0]["late"] == 1 and {x["duty_label"] for x in r["log"]} == {"RS morning duty", "PIT flag raising"}, r
+assert r["people"][0]["valid"] == 1 and r["people"][0]["absent"] == 0 and r["people"][0]["late"] == 1 and {x["duty_label"] for x in r["log"]} == {"RS morning duty", "Flag raising"}, r
 assert "absent, valid reason" in E.get("/api/attendance.csv?from=2026-11-01&to=2026-11-30").text
 print("ok")""")
     with tempfile.TemporaryDirectory() as d:
@@ -348,4 +348,69 @@ def test_roster_weeks_follow_the_term_calendar():
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", WEEK_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+MEET_SCRIPT = r'''
+from starlette.testclient import TestClient
+from backend import cli, db
+from backend.app import app
+db.init()
+people = (("e@x.sg", "Exco E", "exco", "EXCO", ""), ("c@x.sg", "Chair C", "prefect", "Communications", "SC Chair"), ("m@x.sg", "Member M", "prefect", "Communications", ""),
+          ("r@x.sg", "Rapport R", "prefect", "Raffles Rapport", ""), ("w@x.sg", "Wc Chair W", "prefect", "Raffles Rapport", "WC Chair"))
+for em, nm, role, dept, pos in people:
+    cli.create_user(em, nm, role, password="password-123456", quiet=True, dept=dept, position=pos or None)
+H = {"Origin": "http://testserver"}
+def login(em):
+    c = TestClient(app, base_url="http://testserver"); assert c.post("/api/login", json={"email": em, "password": "password-123456"}, headers=H).status_code == 200; return c
+E, C, M, R = login("e@x.sg"), login("c@x.sg"), login("m@x.sg"), login("r@x.sg")
+with db.tx() as con:
+    ids = {r["email"]: r["id"] for r in db.rows(con.execute("SELECT id, email FROM users"))}
+# only a board-wide event becomes a meeting, and only exco/teachers can post those
+assert C.post("/api/events", json={"title": "x", "date": "2026-11-03", "scope": "board", "meeting": True}, headers=H).status_code == 403
+mine = E.post("/api/events", json={"title": "personal", "date": "2026-11-03", "scope": "me", "meeting": True}, headers=H).json()["id"]
+assert E.get("/api/meetings/" + mine).status_code == 200 and C.get("/api/meetings/" + mine).status_code == 404   # every event has a page, for whoever it is for
+mid = E.post("/api/events", json={"title": "Board meeting 4", "date": "2026-11-03", "scope": "board", "meeting": True, "public": True}, headers=H).json()["id"]
+cal = {e["id"]: e for e in E.get("/api/calendar?from=2026-11-01&to=2026-11-30").json()["events"]}
+assert cal[mid]["meeting"] == 1 and cal[mid]["public"] == 0                       # meetings aren't listed publicly
+# agenda: exco writes it, everyone signed in reads it
+assert E.put(f"/api/meetings/{mid}/agenda", json={"agenda": "1. Opening\n2. Duty roster"}, headers=H).status_code == 200
+assert C.put(f"/api/meetings/{mid}/agenda", json={"agenda": "hacked"}, headers=H).status_code == 403
+g = M.get(f"/api/meetings/{mid}").json()
+assert g["agenda"].startswith("1. Opening") and g["groups"] == [] and not g["can_edit"]    # a plain member sees the agenda only
+# the chair sees and marks only their own standing comm
+cg = C.get(f"/api/meetings/{mid}").json()["groups"]
+assert [x["dept"] for x in cg] == ["Communications"] and {m["name"] for m in cg[0]["members"]} == {"Chair C", "Member M"}
+mark = lambda c, who, st: c.post(f"/api/meetings/{mid}/attendance", json={"user_id": ids[who], "status": st}, headers=H)
+assert mark(C, "m@x.sg", "late_valid").status_code == 200 and mark(C, "c@x.sg", "present").status_code == 200
+assert mark(C, "r@x.sg", "present").status_code == 403                             # another comm
+assert mark(M, "m@x.sg", "present").status_code == 403                             # members can't mark
+assert mark(R, "r@x.sg", "present").status_code == 403                             # a WC chair isn't an SC chair
+assert mark(C, "m@x.sg", "nonsense").status_code == 400
+eg = E.get(f"/api/meetings/{mid}").json()
+assert {x["dept"] for x in eg["groups"]} >= {"EXCO", "Communications", "Raffles Rapport"} and eg["can_edit"]
+st = {m["name"]: m["status"] for x in eg["groups"] for m in x["members"]}
+assert st["Member M"] == "late_valid" and st["Chair C"] == "present" and st["Rapport R"] == ""
+assert mark(E, "r@x.sg", "absent").status_code == 200 and mark(C, "m@x.sg", "").status_code == 200   # exco marks anyone; clearing works
+csv = E.get(f"/api/meetings/{mid}/attendance.csv").text
+assert "absent, no valid reason" in csv and "Rapport R" in csv and C.get(f"/api/meetings/{mid}/attendance.csv").status_code == 403
+# a standing comm's event: its chair added it, so the chair runs the page; its members see it; other comms don't
+cev = C.post("/api/events", json={"title": "Comms catch-up", "date": "2026-11-05", "scope": "dept", "dept": "Communications"}, headers=H).json()["id"]
+assert M.get(f"/api/meetings/{cev}").status_code == 200 and R.get(f"/api/meetings/{cev}").status_code == 404
+pg = C.get(f"/api/meetings/{cev}").json()
+assert pg["can_edit"] and [x["dept"] for x in pg["groups"]] == ["Communications"] and not M.get(f"/api/meetings/{cev}").json()["can_edit"]
+assert C.put(f"/api/meetings/{cev}/agenda", json={"agenda": "Plan the newsletter"}, headers=H).status_code == 200
+assert M.put(f"/api/meetings/{cev}/agenda", json={"agenda": "x"}, headers=H).status_code == 403
+assert C.post(f"/api/meetings/{cev}/items", data={"title": "Notes", "note": "in Drive"}, headers=H).status_code == 200
+assert M.post(f"/api/meetings/{cev}/items", data={"title": "Nope", "note": "x"}, headers=H).status_code == 403
+assert [i["title"] for i in M.get(f"/api/meetings/{cev}").json()["items"]] == ["Notes"]
+assert C.get(f"/api/meetings/{cev}/attendance.csv").status_code == 200 and "Rapport R" not in C.get(f"/api/meetings/{cev}/attendance.csv").text
+print("ok")
+'''
+
+
+def test_board_meetings_agenda_and_attendance_by_standing_comm():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", MEET_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

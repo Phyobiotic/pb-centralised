@@ -99,7 +99,16 @@ CREATE TABLE IF NOT EXISTS duty_attendance (       -- exco marks who turned up f
 CREATE TABLE IF NOT EXISTS events (
   id TEXT PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, note TEXT, public INTEGER NOT NULL DEFAULT 1,
   end_date TEXT, time TEXT,
-  owner_id TEXT, dept TEXT, scope TEXT NOT NULL DEFAULT 'board'
+  owner_id TEXT, dept TEXT, scope TEXT NOT NULL DEFAULT 'board',
+  meeting INTEGER NOT NULL DEFAULT 0, agenda TEXT                 -- a board meeting has its own page: agenda and attendance
+);
+CREATE TABLE IF NOT EXISTS meeting_attendance (                   -- who came to a board meeting; each standing comm's chair or sec marks their own
+  event_id TEXT NOT NULL, user_id TEXT NOT NULL, status TEXT NOT NULL, marked_by TEXT, marked_at TEXT,
+  PRIMARY KEY (event_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS meeting_items (                        -- what a board meeting needs on the day: a file, a link, or a note on where to find something
+  id TEXT PRIMARY KEY, event_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT, note TEXT,
+  file_path TEXT, file_name TEXT, created_by TEXT, created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS news (
   id TEXT PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, body TEXT,
@@ -391,6 +400,8 @@ def init():
             for col in ("owner_id TEXT", "dept TEXT", "scope TEXT NOT NULL DEFAULT 'board'"):      # a database made before announcements had an audience
                 con.execute(f"ALTER TABLE news ADD COLUMN IF NOT EXISTS {col}")
             con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS admin INTEGER NOT NULL DEFAULT 0")
+            con.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS meeting INTEGER NOT NULL DEFAULT 0")
+            con.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS agenda TEXT")
             con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wc TEXT")
             con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wc_head INTEGER NOT NULL DEFAULT 0")
             for k, v in DEFAULT_SETTINGS.items():
@@ -403,7 +414,7 @@ def init():
         con.executescript(SCHEMA)
         for table, col in (("ocr_lines", "fixed TEXT"), ("events", "end_date TEXT"), ("events", "time TEXT"), ("bookings", "reviewed_at TEXT"),
                            ("users", "dept TEXT"), ("users", "admin INTEGER NOT NULL DEFAULT 0"), ("users", "wc TEXT"), ("users", "wc_head INTEGER NOT NULL DEFAULT 0"), ("users", "position TEXT"), ("events", "owner_id TEXT"), ("events", "dept TEXT"),
-                           ("events", "scope TEXT NOT NULL DEFAULT 'board'"), ("news", "owner_id TEXT"), ("news", "dept TEXT"),
+                           ("events", "scope TEXT NOT NULL DEFAULT 'board'"), ("events", "meeting INTEGER NOT NULL DEFAULT 0"), ("events", "agenda TEXT"), ("news", "owner_id TEXT"), ("news", "dept TEXT"),
                            ("news", "scope TEXT NOT NULL DEFAULT 'board'")):
             try:   # databases made before these columns existed
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")

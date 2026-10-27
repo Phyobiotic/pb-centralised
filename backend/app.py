@@ -781,7 +781,7 @@ async def attendance_mark(request: Request):
         date.fromisoformat(day)
     except ValueError:
         return err("Choose a date.")
-    if not duty or not who or st not in ("present", "late", "absent", "absent_valid", ""):
+    if not duty or not who or st not in ("present", "late", "late_valid", "absent", "absent_valid", ""):
         return err("Choose a status for that prefect.")
     with db.tx() as con:
         con.execute("DELETE FROM duty_attendance WHERE date = ? AND duty = ? AND prefect_name = ?", (day, duty, who))
@@ -796,8 +796,8 @@ def _duty_label(key: str) -> str:
         return "RS morning duty"
     if key == "pit":
         return "PIT morning duty"
-    if key == "pit-flag":
-        return "PIT flag raising"
+    if key == "flag":
+        return "Flag raising"
     if key.startswith("break:"):
         return "Break duty " + key[6:]
     return key
@@ -824,7 +824,7 @@ async def attendance_list(request: Request):
     tally: dict = {}
     for r in rows:
         t = tally.setdefault(r["prefect_name"], {"prefect_name": r["prefect_name"], "present": 0, "late": 0, "absent": 0, "valid": 0})
-        t["valid" if r["status"] == "absent_valid" else r["status"]] += 1
+        t["valid" if r["status"] == "absent_valid" else ("late" if r["status"] == "late_valid" else r["status"])] += 1
     people = sorted(tally.values(), key=lambda t: (-t["absent"], -t["late"], t["prefect_name"]))
     return JSONResponse({"from": frm, "to": to, "people": people, "log": rows})
 
@@ -840,6 +840,198 @@ async def attendance_csv(request: Request):
     for r in rows:
         w.writerow([r["date"], r["duty_label"], r["prefect_name"], {"absent": "absent, no valid reason", "absent_valid": "absent, valid reason"}.get(r["status"], r["status"]), r["marked_by"] or ""])
     return Response("\ufeff" + buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="ripb-duty-attendance-{frm}-to-{to}.csv"'})
+
+
+# ---------------- board meetings: an agenda and attendance for each standing comm ----------------
+
+MEETING_STATUS = ("present", "late", "late_valid", "absent", "absent_valid", "")
+
+
+def _meeting(con, u: dict, mid: str):
+    """The event if this person may see it (every calendared event has its own page), else None."""
+    ev = db.one(con.execute("SELECT * FROM events WHERE id = ?", (mid,)))
+    if not ev:
+        return None
+    seen = _events_between(con, ev["date"], ev["date"], u)
+    return ev if any(x["id"] == mid for x in seen) else None
+
+
+def _can_edit(u: dict, ev: dict) -> bool:
+    """Exco and teachers, and whoever added the event, write its agenda and materials."""
+    return auth.power(u) in MANAGERS or ev.get("owner_id") == u["id"]
+
+
+def _audience(con, ev: dict) -> list[dict]:
+    """Everyone the event is for (the one who added it, for a personal event)."""
+    base = "SELECT id, name, class, position, dept, wc FROM users WHERE active = 1 AND role != 'teacher'"
+    if ev["scope"] == "board":
+        return db.rows(con.execute(base + " ORDER BY name"))
+    if ev["scope"] == "dept":
+        return db.rows(con.execute(base + " AND dept = ? ORDER BY name", (ev["dept"],)))
+    if ev["scope"] == "wc":
+        return db.rows(con.execute(base + " AND wc = ? ORDER BY name", (ev["dept"],)))
+    return []
+
+
+def _can_mark(u: dict, ev: dict, member: dict) -> bool:
+    """Exco, teachers and whoever added the event mark everyone; a standing comm's chair or sec marks their own comm; a working comm's chair or sec their own."""
+    if _can_edit(u, ev):
+        return True
+    if ev["scope"] == "wc":
+        return bool(auth.wc_lead(u) and u.get("wc") and u["wc"] == ev["dept"])
+    return bool(auth.sc_lead(u) and member.get("dept") and u.get("dept") == member["dept"])
+
+
+@require()
+async def meetings_list(request: Request):
+    u = request.state.user
+    t = date.today()
+    with db.tx() as con:
+        evs = _events_between(con, (t - timedelta(days=400)).isoformat(), (t + timedelta(days=400)).isoformat(), u)
+    keep = ("id", "title", "date", "end_date", "time", "note")
+    return JSONResponse({"today": t.isoformat(), "meetings": [{k: e[k] for k in keep} for e in evs]})
+
+
+@require()
+async def meeting_get(request: Request):
+    u = request.state.user
+    with db.tx() as con:
+        ev = _meeting(con, u, request.path_params["id"])
+        if not ev:
+            return err("Not found.", 404)
+        groups = []
+        got = {r["user_id"]: r["status"] for r in con.execute("SELECT user_id, status FROM meeting_attendance WHERE event_id = ?", (ev["id"],))}
+        by: dict = {}
+        for p in _audience(con, ev):
+            if _can_mark(u, ev, p):
+                label = ev["dept"] if ev["scope"] == "wc" else (p["dept"] or "No standing comm")
+                by.setdefault(label, []).append({"id": p["id"], "name": p["name"], "class": p["class"], "position": p["position"] or "", "status": got.get(p["id"], "")})
+        order = {d: i for i, d in enumerate(auth.DEPTS)}
+        groups = [{"dept": d, "members": m} for d, m in sorted(by.items(), key=lambda kv: (order.get(kv[0], 99), kv[0]))]
+        items = db.rows(con.execute("SELECT id, title, url, note, file_name, created_by FROM meeting_items WHERE event_id = ? ORDER BY created_at, id", (ev["id"],)))
+    return JSONResponse({"event": {k: ev[k] for k in ("id", "title", "date", "end_date", "time", "note")}, "agenda": ev.get("agenda") or "",
+                         "can_edit": _can_edit(u, ev), "groups": groups, "items": items, "scope": ev["scope"], "audience": ev["dept"] or ""})
+
+
+@require()
+async def meeting_agenda(request: Request):
+    u = request.state.user
+    b = await body(request)
+    with db.tx() as con:
+        ev = _meeting(con, u, request.path_params["id"])
+        if not ev:
+            return err("Not found.", 404)
+        if not _can_edit(u, ev):
+            return err("Only exco, teachers or whoever added the event can change this.", 403)
+        con.execute("UPDATE events SET agenda = ? WHERE id = ?", (s(b.get("agenda"), 6000), ev["id"]))
+    return JSONResponse({"ok": True})
+
+
+@require()
+async def meeting_item_add(request: Request):
+    u = request.state.user
+    form = await request.form(max_part_size=MAX_UPLOAD)
+    title, url, note = s(form.get("title"), 200), s(form.get("url"), 500), s(form.get("note"), 2000)
+    f = form.get("file")
+    data = await f.read() if f is not None and hasattr(f, "read") and getattr(f, "filename", "") else b""
+    if url and not re.match(r"https?://\S+$", url):
+        if re.match(r"[\w-]+(\.[\w-]+)+(/\S*)?$", url):
+            url = "https://" + url
+        else:
+            return err("That link doesn't look right. It should start with https://")
+    if len(data) > MAX_UPLOAD:
+        return err("That file is over 15 MB.")
+    if not (url or note or data):
+        return err("Add a file, a link or a note.")
+    name = os.path.basename(getattr(f, "filename", "") or "")[:120] if data else ""
+    title = title or name or url or note[:60]
+    iid = db.new_id()
+    with db.tx() as con:
+        ev = _meeting(con, u, request.path_params["id"])
+        if not ev:
+            return err("Not found.", 404)
+        if not _can_edit(u, ev):
+            return err("Only exco, teachers or whoever added the event can change this.", 403)
+        path = ""
+        if data:
+            ext = re.sub(r"[^A-Za-z0-9.]", "", os.path.splitext(name)[1])[:8]
+            path = await run_in_threadpool(_save_upload, data, f"mtg_{iid}{ext}")
+        con.execute("INSERT INTO meeting_items(id, event_id, title, url, note, file_path, file_name, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (iid, ev["id"], title, url, note, path, name, u["name"], datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    if data:
+        await _publish()
+    return JSONResponse({"ok": True})
+
+
+@require()
+async def meeting_item_delete(request: Request):
+    u = request.state.user
+    with db.tx() as con:
+        ev = _meeting(con, u, request.path_params["id"])
+        if ev and not _can_edit(u, ev):
+            return err("Only exco, teachers or whoever added the event can change this.", 403)
+        it = db.one(con.execute("SELECT id, file_path FROM meeting_items WHERE id = ? AND event_id = ?", (request.path_params["iid"], request.path_params["id"]))) if ev else None
+        if not it:
+            return err("Not found.", 404)
+        con.execute("DELETE FROM meeting_items WHERE id = ?", (it["id"],))
+    if it["file_path"]:
+        (config.UPLOAD_DIR / it["file_path"]).unlink(missing_ok=True)
+        await _publish()
+    return JSONResponse({"ok": True})
+
+
+@require()
+async def meeting_item_file(request: Request):
+    u = request.state.user
+    with db.tx() as con:
+        ev = _meeting(con, u, request.path_params["id"])
+        it = db.one(con.execute("SELECT file_path, file_name FROM meeting_items WHERE id = ? AND event_id = ?", (request.path_params["iid"], request.path_params["id"]))) if ev else None
+    if not it or not it["file_path"] or not persist.fetch(f"uploads/{it['file_path']}"):
+        return err("File not found.", 404)
+    return FileResponse(config.UPLOAD_DIR / it["file_path"], filename=it["file_name"] or it["file_path"], headers={"Cache-Control": "private, max-age=600"})
+
+
+@require()
+async def meeting_mark(request: Request):
+    u = request.state.user
+    b = await body(request)
+    st, uid = s(b.get("status"), 20), s(b.get("user_id"), 60)
+    if st not in MEETING_STATUS:
+        return err("Choose a status for that person.")
+    with db.tx() as con:
+        ev = _meeting(con, u, request.path_params["id"])
+        who = next((p for p in _audience(con, ev) if p["id"] == uid), None) if ev else None
+        if not ev or not who:
+            return err("Not found.", 404)
+        if not _can_mark(u, ev, who):
+            return err("Only exco, or the chair or sec of that comm, can take its attendance.", 403)
+        con.execute("DELETE FROM meeting_attendance WHERE event_id = ? AND user_id = ?", (ev["id"], uid))
+        if st:
+            con.execute("INSERT INTO meeting_attendance(event_id, user_id, status, marked_by, marked_at) VALUES (?,?,?,?,?)",
+                        (ev["id"], uid, st, u["name"], datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    return JSONResponse({"ok": True})
+
+
+@require()
+async def meeting_csv(request: Request):
+    u = request.state.user
+    with db.tx() as con:
+        ev = _meeting(con, u, request.path_params["id"])
+        if not ev:
+            return err("Not found.", 404)
+        if not _can_edit(u, ev):
+            return err("Only exco, teachers or whoever added the event can download this.", 403)
+        got = {r["user_id"]: r for r in db.rows(con.execute("SELECT user_id, status, marked_by FROM meeting_attendance WHERE event_id = ?", (ev["id"],)))}
+        rows = [{**p, "status": (got.get(p["id"]) or {}).get("status", ""), "marked_by": (got.get(p["id"]) or {}).get("marked_by", "")} for p in _audience(con, ev)]
+        rows.sort(key=lambda r: (r["dept"] or "", r["name"]))
+    names = {"present": "present", "late": "late, no valid reason", "late_valid": "late, valid reason", "absent": "absent, no valid reason",
+             "absent_valid": "absent, valid reason", "": "not marked"}
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Standing comm", "Name", "Class", "Position", "Status", "Marked by"])
+    for r in rows:
+        w.writerow([r["dept"] or "", r["name"], r["class"] or "", r["position"] or "", names.get(r["status"], r["status"]), r["marked_by"] or ""])
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="ripb-event-{ev["date"]}.csv"'})
 
 
 # ---------------- management ----------------
@@ -1154,11 +1346,12 @@ async def events_create(request: Request):
         return err("Add a title and a date.")
     if e and (not re.fullmatch(r"\d{4}-\d{2}-\d{2}", e) or e < d):
         return err("The end date must be on or after the start date.")
+    meeting = 1 if (b.get("meeting") and scope == "board") else 0         # only a board-wide event can be a board meeting
     eid = db.new_id()
     with db.tx() as con:
-        con.execute("INSERT INTO events(id, date, title, note, public, end_date, time, owner_id, dept, scope) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (eid, d, s(b.get("title"), 200), s(b.get("note"), 500), 1 if (b.get("public") and scope == "board") else 0,
-                     e if e and e != d else None, t or None, u["id"], dept if scope in ("dept", "wc") else None, scope))
+        con.execute("INSERT INTO events(id, date, title, note, public, end_date, time, owner_id, dept, scope, meeting) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (eid, d, s(b.get("title"), 200), s(b.get("note"), 500), 1 if (b.get("public") and scope == "board" and not meeting) else 0,
+                     e if e and e != d else None, t or None, u["id"], dept if scope in ("dept", "wc") else None, scope, meeting))
     return JSONResponse({"ok": True, "id": eid})
 
 
@@ -1369,6 +1562,14 @@ routes = [
     Route("/api/news", news_list),
     Route("/api/events", events_create, methods=["POST"]),
     Route("/api/events/{id}", event_delete, methods=["DELETE"]),
+    Route("/api/meetings", meetings_list),
+    Route("/api/meetings/{id}", meeting_get),
+    Route("/api/meetings/{id}/agenda", meeting_agenda, methods=["PUT"]),
+    Route("/api/meetings/{id}/items", meeting_item_add, methods=["POST"]),
+    Route("/api/meetings/{id}/items/{iid}", meeting_item_delete, methods=["DELETE"]),
+    Route("/api/meetings/{id}/items/{iid}/file", meeting_item_file),
+    Route("/api/meetings/{id}/attendance", meeting_mark, methods=["POST"]),
+    Route("/api/meetings/{id}/attendance.csv", meeting_csv),
     Route("/api/admin/events", events_create, methods=["POST"]),
     Route("/api/admin/{kind}/{id}", delete_item, methods=["DELETE"]),
     Route("/api/lines/next", lines_next),

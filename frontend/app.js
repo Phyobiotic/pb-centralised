@@ -42,6 +42,42 @@ function armed(btn, armedText, act) {
     btn._a = setTimeout(() => { btn.dataset.armed = ""; btn.textContent = was; }, 3500);
   };
 }
+/* Dialogs leave the way they came in. On a phone the sheet can also be pulled down by its handle or title:
+   it follows the finger 1:1, and on release the speed decides, not just the distance (a flick closes it). */
+const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+function sheetClose(dlg, from = 0) {
+  if (!dlg.open || dlg._leaving) return;
+  dlg._leaving = true;
+  const phone = matchMedia("(max-width: 560px)").matches, ms = calm() ? 1 : 220, opt = { duration: ms, easing: "cubic-bezier(.4, 0, 1, 1)", fill: "forwards" };
+  try { dlg.animate([{ opacity: 1 }, { opacity: 0 }], { ...opt, pseudoElement: "::backdrop" }); } catch (e) { /* older Safari: the scrim just goes with the sheet */ }
+  const a = dlg.animate(phone ? [{ transform: `translateY(${from}px)` }, { transform: `translateY(${dlg.offsetHeight + 24}px)` }] : [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(8px) scale(.98)" }], opt);
+  a.onfinish = () => { dlg._leaving = false; dlg.style.transform = ""; dlg.close(); a.cancel(); };
+}
+function wireSheet(dlg) {
+  dlg.addEventListener("cancel", e => { e.preventDefault(); sheetClose(dlg); });   // Escape takes the same exit
+  let g = null;
+  dlg.addEventListener("pointerdown", e => {
+    if (!matchMedia("(max-width: 560px)").matches || !e.target.closest(".grip, .row.between:first-child") || e.target.closest("button, a, input, select, textarea")) return;
+    g = { id: e.pointerId, y0: e.clientY, dy: 0, pts: [[e.timeStamp, e.clientY]] };
+    dlg.setPointerCapture(e.pointerId);
+  });
+  dlg.addEventListener("pointermove", e => {
+    if (!g || e.pointerId !== g.id) return;
+    const d = e.clientY - g.y0;
+    g.dy = d > 0 ? d : d * 0.2;                      // pulling up meets resistance; pulling down is 1:1
+    dlg.style.transform = `translateY(${g.dy}px)`;
+    g.pts.push([e.timeStamp, e.clientY]); if (g.pts.length > 5) g.pts.shift();
+  });
+  const release = e => {
+    if (!g || e.pointerId !== g.id) return;
+    const [t0, y0] = g.pts[0], [t1, y1] = g.pts.at(-1), v = t1 > t0 ? (y1 - y0) / (t1 - t0) * 1000 : 0;   // px per second
+    const rest = g.dy + (v / 1000) * 0.998 / (1 - 0.998), from = g.dy;                                   // where a flick would come to rest
+    g = null;
+    if (rest > dlg.offsetHeight * 0.4) { dlg.style.transform = ""; sheetClose(dlg, from); }
+    else { dlg.style.transform = ""; if (!calm()) dlg.animate([{ transform: `translateY(${from}px)` }, { transform: "none" }], { duration: 380, easing: "cubic-bezier(.2, .9, .3, 1)" }); }
+  };
+  dlg.addEventListener("pointerup", release); dlg.addEventListener("pointercancel", release);
+}
 // Hold a submit button while its request is in flight, so a double tap can't send twice.
 async function working(btn, fn) {
   if (btn) { btn.disabled = true; btn.setAttribute("aria-busy", "true"); }
@@ -111,22 +147,95 @@ const PAGES = {
   records: { t: "Records", f: pageRecords, auth: true },
   booking: { t: "Booking", f: pageBooking, auth: true },
   student: { t: "Student", f: pageStudent, auth: true },
+  meetings: { t: "Meetings", f: pageMeetings, auth: true },
+  meeting: { t: "Meeting", f: pageMeeting, auth: true },
   rosters: { t: "Rosters", f: pageRosters, auth: true },
   admin: { t: "Admin", f: pageAdmin, auth: true, can: () => isManager() || isStandards() },
   slips: { t: "Slips", f: pageSlips, auth: true, can: hasPower },
 };
 function parseHash() { const [p, ...rest] = location.hash.replace(/^#/, "").split("/"); return { page: p || (ME ? "dash" : "login"), arg: rest.join("/") }; }
+/* Navigation: grouped in a sidebar on a laptop, a tab bar with a "More" sheet on a phone. */
+const NAV_ICON = {
+  dash: '<path d="M4 11.5 12 5l8 6.5V20H4z"/><path d="M10 20v-5h4v5"/>',
+  calendar: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/>',
+  meetings: '<circle cx="9" cy="9" r="3"/><path d="M3.5 19c.6-3 2.7-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/><circle cx="17" cy="10" r="2.3"/><path d="M16.5 14.6c2.3.1 3.7 1.4 4.2 4"/>',
+  rosters: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4v2h6V4M9 11h6M9 15h4"/>',
+  book: '<path d="M12 5v14M5 12h14"/>',
+  vwts: '<path d="M12 3 2.5 20h19z"/><path d="M12 10v4M12 17h.01"/>',
+  slips: '<path d="M4 13l2.5-7h11L20 13v6H4z"/><path d="M4 13h5l1 2h4l1-2h5"/>',
+  records: '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5M10 13h6M10 17h4"/>',
+  admin: '<path d="M5 7h14M5 12h14M5 17h14"/><circle cx="9" cy="7" r="2" fill="var(--paper)"/><circle cx="15" cy="12" r="2" fill="var(--paper)"/><circle cx="8" cy="17" r="2" fill="var(--paper)"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  more: '<circle cx="6" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18" cy="12" r="1.2"/>',
+};
+const navIcon = k => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${NAV_ICON[k] || ""}</svg>`;
+const navGroups = () => [
+  ["Board", ["dash", "calendar", "meetings", "rosters"]],
+  ["Discipline", [...(isPrefect() ? ["book", "vwts"] : []), ...(hasPower() ? ["slips"] : []), "records"]],
+  ["Manage", isManager() || isStandards() ? ["admin"] : []],
+].filter(g => g[1].length);
 function nav(cur) {
-  const items = !ME ? [] : [
-    "dash", ...(isPrefect() ? ["book", "vwts"] : []), ...(hasPower() ? ["slips"] : []), "records", "rosters", "calendar", ...(isManager() || isStandards() ? ["admin"] : []),
-  ];
-  const here = { booking: hasPower() ? "slips" : "records", student: "records" }[cur] || cur;   // a booking or student belongs to the list it was opened from
-  const on = k => k === here ? ` class="on" aria-current="page"` : "";
-  $("#nav").innerHTML = items.map(k => `<a href="#${k}"${on(k)}>${PAGES[k].t}</a>`).join("") +
-    (ME ? `<span class="sep" aria-hidden="true"></span><a href="#" id="signout" class="out">Sign out</a>` : `<a href="#login"${on("login")}>Sign in</a>`);
-  $("#nav a.on")?.scrollIntoView({ block: "nearest", inline: "center" });   // on a phone the menu scrolls; keep this page's link in view
-  $("#signout")?.addEventListener("click", async e => { e.preventDefault(); await api("/api/logout", { method: "POST" }); ME = null; location.hash = "login"; });
+  document.body.classList.toggle("side", !!ME);
+  const here = { booking: hasPower() ? "slips" : "records", student: "records", meeting: "meetings" }[cur] || cur;   // a booking or student belongs to the list it was opened from
+  const link = k => `<a href="#${k}" title="${PAGES[k].t}"${k === here ? ` class="on" aria-current="page"` : ""}>${navIcon(k)}<span>${PAGES[k].t}</span></a>`;
+  const nm = ME ? esc((ME.name || ME.email || "").split(" ").slice(0, 2).join(" ")) : "";
+  if (!ME) {
+    $("#hnav").innerHTML = `<a href="#calendar"${here === "calendar" ? ` class="on"` : ""}>Calendar</a><a href="#login"${here === "login" ? ` class="on"` : ""}>Sign in</a>`;
+    $("#nav").innerHTML = ""; $("#menu-btn").hidden = true; nav.sig = ""; return;
+  }
+  $("#hnav").innerHTML = "";
+  const sig = JSON.stringify([ME.id, ME.role, ME.admin, nm, navGroups()]);
+  if (nav.sig === sig && $("#nav .ngroup")) {     // same menu as before: move the highlight, leave the rest alone (keeps scroll, focus and hover)
+    $$("#nav .ngroup a").forEach(a => { const on = a.getAttribute("href") === "#" + here; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
+    if (nav.cur !== here) { document.body.classList.remove("menu-open"); $("#menu-btn").setAttribute("aria-expanded", "false"); }
+    nav.cur = here; $("#menu-btn").hidden = false; return;
+  }
+  nav.sig = sig; nav.cur = here;
+  let col = false; try { col = localStorage.getItem("nav-collapsed") === "1"; } catch (e) {}
+  if (!nav.init) { nav.init = true; document.body.classList.toggle("collapsed", col); }
+  const chev = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/></svg>`;
+  $("#nav").innerHTML = `<div class="nbrand"><a href="#dash" class="brand" title="Dashboard"><img class="mark" src="/static/logo.png" alt="" width="28" height="28"><span>RIPB Hub</span></a><button type="button" id="nav-toggle" aria-label="Collapse or expand the menu" title="Collapse or expand the menu">${chev}</button></div>` + navGroups().map(([g, ks]) => `<div class="ngroup"><div class="nlabel">${g}</div>${ks.map(link).join("")}</div>`).join("")
+    + `<div class="nuser"><span class="small muted">${nm}</span><a href="#password" class="small">Password</a><a href="#" class="small out signout">Sign out</a></div>`;
+  $("#nav-toggle").onclick = () => { const c = document.body.classList.toggle("collapsed"); try { localStorage.setItem("nav-collapsed", c ? "1" : "0"); } catch (e) {} };
+  // phone: the same panel slides in from the left behind a hamburger button
+  document.body.classList.remove("menu-open"); $("#menu-btn").hidden = false; $("#menu-btn").setAttribute("aria-expanded", "false");
+  if (!nav.menu) {
+    nav.menu = true;
+    const scrim = document.createElement("div"); scrim.id = "scrim"; document.body.append(scrim);
+    const set = on => {
+      document.body.classList.toggle("menu-open", on); $("#menu-btn").setAttribute("aria-expanded", String(on));
+      if (on) $("#nav a.on, #nav a")?.focus({ preventScroll: true });
+      else if ($("#nav").contains(document.activeElement)) $("#menu-btn").focus({ preventScroll: true });   // focus never stays in a hidden panel
+    };
+    // The open panel follows a leftward swipe 1:1; on release its speed decides, using the same projection as the sheets.
+    const dr = $("#nav"); let g = null;
+    dr.addEventListener("pointerdown", e => { if (e.pointerType === "mouse" || !document.body.classList.contains("menu-open")) return; g = { id: e.pointerId, x0: e.clientX, y0: e.clientY, dx: 0, live: false, pts: [[e.timeStamp, e.clientX]] }; });
+    dr.addEventListener("pointermove", e => {
+      if (!g || e.pointerId !== g.id) return;
+      const dx = e.clientX - g.x0, dy = e.clientY - g.y0;
+      if (!g.live) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        if (dx < 0 && Math.abs(dx) > Math.abs(dy) * 1.5) { g.live = true; dr.setPointerCapture(e.pointerId); dr.style.transition = "none"; scrim.style.transition = "none"; } else { g = null; return; }
+      }
+      g.dx = Math.min(0, dx); dr.style.transform = `translateX(${g.dx}px)`; scrim.style.opacity = String(Math.max(0, 1 + g.dx / dr.offsetWidth));
+      g.pts.push([e.timeStamp, e.clientX]); if (g.pts.length > 5) g.pts.shift();
+    });
+    const let_go = e => {
+      if (!g || e.pointerId !== g.id) return;
+      const w = g.live, dx = g.dx, [t0, x0] = g.pts[0], [t1, x1] = g.pts.at(-1), v = t1 > t0 ? (x1 - x0) / (t1 - t0) * 1000 : 0;
+      g = null; if (!w) return;
+      dr.style.transition = ""; dr.style.transform = ""; scrim.style.transition = ""; scrim.style.opacity = "";   // the CSS transition carries on from where the finger left it
+      set(dx + (v / 1000) * 0.998 / (1 - 0.998) > -dr.offsetWidth * 0.4);
+    };
+    dr.addEventListener("pointerup", let_go); dr.addEventListener("pointercancel", let_go);
+    $("#menu-btn").onclick = () => set(!document.body.classList.contains("menu-open"));
+    scrim.onclick = () => set(false);
+    $("#nav").addEventListener("click", e => { if (e.target.closest("a")) set(false); });
+    document.addEventListener("keydown", e => { if (e.key === "Escape") set(false); });
+  }
+  $$(".signout").forEach(x => x.addEventListener("click", signOut));
 }
+async function signOut(e) { e.preventDefault(); await api("/api/logout", { method: "POST" }); ME = null; location.hash = "login"; }
 async function render() {
   const my = ++RID;
   const { page, arg } = parseHash();
@@ -168,8 +277,11 @@ function prefetch() {
 const targets = () => ME?.post_targets || { board: false, depts: [], wcs: [] };
 const canPost = () => targets().board || targets().depts.length > 0 || (targets().wcs || []).length > 0;
 function audienceOptions(withMe) {
-  const t = targets();
-  return `${withMe ? `<option value="me">Just me</option>` : ""}${t.board ? `<option value="board">The whole board</option>` : ""}${t.depts.length ? `<optgroup label="A standing comm">${t.depts.map(d => `<option value="dept:${esc(d)}">${esc(d)}</option>`).join("")}</optgroup>` : ""}${(t.wcs || []).length ? `<optgroup label="A working comm">${t.wcs.map(d => `<option value="wc:${esc(d)}">${esc(d)}</option>`).join("")}</optgroup>` : ""}`;
+  const t = targets(), opt = (v, l) => `<option value="${esc(v)}">${esc(l)}</option>`;
+  // one flat list: nobody, the board, each standing comm (EXCO isn't one), then each working comm
+  return (withMe ? opt("me", "Just me") : "") + (t.board ? opt("board", "The whole board") : "")
+    + t.depts.filter(d => d !== "EXCO").map(d => opt("dept:" + d, d)).join("")
+    + (t.wcs || []).map(w => opt("wc:" + w, w + " (working comm)")).join("");
 }
 const audience = v => v.startsWith("dept:") ? { scope: "dept", dept: v.slice(5) } : v.startsWith("wc:") ? { scope: "wc", dept: v.slice(3) } : { scope: v, dept: "" };
 const newsTag = n => n.scope === "dept" || n.scope === "wc" ? ` <span class="small muted">· ${esc(n.dept)}</span>` : "";
@@ -223,34 +335,46 @@ async function pageCalendar(el) {
   <dialog id="c-dlg"></dialog>`;
   const move = n => { const f = dateOf(CAL_MONTH); f.setMonth(f.getMonth() + n); CAL_MONTH = isoOf(f); render(); };
   $("#c-prev").onclick = () => move(-1); $("#c-next").onclick = () => move(1);
+  let sw = null; const cal = $(".cal");          // swipe sideways across the month to turn the page
+  cal.addEventListener("touchstart", e => { sw = [e.touches[0].clientX, e.touches[0].clientY]; }, { passive: true });
+  cal.addEventListener("touchend", e => { if (!sw) return; const t = e.changedTouches[0], dx = t.clientX - sw[0], dy = t.clientY - sw[1]; sw = null; if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 2) move(dx < 0 ? 1 : -1); }, { passive: true });
   $("#c-today").onclick = () => { CAL_MONTH = today().slice(0, 8) + "01"; render(); };
   $("#c-duty") && ($("#c-duty").onchange = e => { CAL_DUTIES = e.target.checked; try { localStorage.setItem("cal-duties", CAL_DUTIES ? "1" : "0"); } catch (err) {} render(); });
   const dlg = $("#c-dlg");
-  const close = () => dlg.close();
+  const close = () => sheetClose(dlg);
+  wireSheet(dlg);
   dlg.onclick = e => { if (e.target === dlg) close(); };   // tap outside to close
   const openAdd = day => {
-    dlg.innerHTML = `<form id="c-f" class="form stack"><div class="row between"><h2>New event</h2><button type="button" class="link" id="c-x">Cancel</button></div>
+    dlg.innerHTML = `<div class="grip" aria-hidden="true"></div><form id="c-f" class="form stack"><div class="row between"><h2>New event</h2><button type="button" class="link" id="c-x">Cancel</button></div>
       <label>Title<input id="e-t" required maxlength="200"></label>
+      ${targets().board ? `<label class="check sub" id="e-mw"><input type="checkbox" id="e-m"><span class="chk2"><b>Board meeting</b><span class="small muted">Named for the month and sent to the whole board</span></span></label>` : ""}
       <div class="row2"><label>Date<input id="e-d" type="date" value="${day}" required></label><label>Last day (optional)<input id="e-e" type="date"></label></div>
       <label>Time (optional)<input id="e-tm" placeholder="e.g. 2:30–4:00 pm" maxlength="20"></label>
       <label>Note (optional)<input id="e-n" maxlength="500" placeholder="Where, what to bring…"></label>
-      <label>Who can see it<select id="e-s">${audienceOptions(true)}</select></label>
+      <label id="e-sw">Who can see it<select id="e-s">${audienceOptions(true)}</select></label>
       ${targets().board ? `<label class="check sub" id="e-pw" hidden><input type="checkbox" id="e-p" checked> Show to people who aren't signed in</label>` : ""}
       ${!canPost() ? `<p class="small muted">Ask an exco member to put you in a standing comm to share events with it.</p>` : ""}
       <div id="e-err"></div><div><button class="primary">Add event</button></div></form>`;
     dlg.showModal(); $("#e-t").focus();
     $("#c-x").onclick = close;
-    $("#e-s").onchange = () => { const w = $("#e-pw"); if (w) w.hidden = $("#e-s").value !== "board"; };
+    let auto = "";                                                   // the title we filled in, so we only replace our own
+    $("#e-s").onchange = () => { const w = $("#e-pw"); if (w) w.hidden = $("#e-s").value !== "board" || !!$("#e-m")?.checked; };
+    $("#e-m") && ($("#e-m").onchange = () => {   // a meeting is boardwide, isn't listed publicly, and is named for the month it's made in
+      const on = $("#e-m").checked, t = $("#e-t");
+      if (on) { $("#e-s").value = "board"; if (!t.value.trim() || t.value === auto) { auto = `${MON[new Date().getMonth()]} Board Meeting`; t.value = auto; } }
+      else if (t.value === auto) { t.value = ""; auto = ""; }
+      $("#e-sw").hidden = on; $("#e-s").onchange(); });
+    $("#e-s").onchange();
     $("#c-f").onsubmit = async e => { e.preventDefault();
-      try { await api("/api/events", { method: "POST", json: { title: $("#e-t").value, date: $("#e-d").value, end_date: $("#e-e").value, time: $("#e-tm").value, note: $("#e-n").value, ...audience($("#e-s").value), public: !!$("#e-p")?.checked } });
+      try { await api("/api/events", { method: "POST", json: { title: $("#e-t").value, date: $("#e-d").value, end_date: $("#e-e").value, time: $("#e-tm").value, note: $("#e-n").value, ...audience($("#e-s").value), public: !!$("#e-p")?.checked && !$("#e-m")?.checked, meeting: !!$("#e-m")?.checked } });
         close(); toast("Event added"); render(); }
       catch (err) { $("#e-err").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; } };
   };
   const openDay = day => {
     const its = items[day] || [];
     if (!its.length && can) return openAdd(day);
-    dlg.innerHTML = `<div class="stack"><div class="row between"><h2>${dayLabel(day)}${["Today", "Tomorrow"].includes(dayLabel(day)) ? ` <span class="muted">· ${shortDay(day)}</span>` : ""}</h2><button type="button" class="link" id="c-x">Close</button></div>
-      ${its.length ? `<div class="list">${its.map(e => e.kind === "ev" ? `<div><span><b>${esc(e.title)}</b>${who(e) ? ` <span class="small muted">· ${esc(who(e))}</span>` : ""}<br><span class="small muted">${e.end_date ? `${shortDay(e.date)} – ${shortDay(e.end_date)}` : ""}${e.end_date && e.time ? " · " : ""}${esc(e.time || "")}${(e.end_date || e.time) && e.note ? " · " : ""}${esc(e.note || "")}</span></span>${mine(e) ? `<button class="link danger" data-del="${e.id}">Delete</button>` : ""}</div>`
+    dlg.innerHTML = `<div class="grip" aria-hidden="true"></div><div class="stack"><div class="row between"><h2>${dayLabel(day)}${["Today", "Tomorrow"].includes(dayLabel(day)) ? ` <span class="muted">· ${shortDay(day)}</span>` : ""}</h2><button type="button" class="link" id="c-x">Close</button></div>
+      ${its.length ? `<div class="list">${its.map(e => e.kind === "ev" ? `<div><span><b>${esc(e.title)}</b>${who(e) ? ` <span class="small muted">· ${esc(who(e))}</span>` : ""}<br><a class="small" href="#meeting/${e.id}">Open page</a><br><span class="small muted">${e.end_date ? `${shortDay(e.date)} – ${shortDay(e.end_date)}` : ""}${e.end_date && e.time ? " · " : ""}${esc(e.time || "")}${(e.end_date || e.time) && e.note ? " · " : ""}${esc(e.note || "")}</span></span>${mine(e) ? `<button class="link danger" data-del="${e.id}">Delete</button>` : ""}</div>`
         : `<div><span><span class="key duty">${esc(e.duty)}</span><br><span class="small muted">${esc(e.time)}${e.where ? " · " + esc(e.where) : ""}</span></span></div>`).join("")}</div>` : `<p class="muted">Nothing on this day.</p>`}
       ${can ? `<div><button id="c-add2">Add event on this day</button></div>` : ""}</div>`;
     dlg.showModal();
@@ -382,12 +506,13 @@ async function pageVwts(el) {
       <div class="form"><label>Date<input type="date" id="vd" value="${today()}"></label><label>Location (optional)<input id="vl"></label></div>
       <label>Note (optional)<input id="vn"></label>
       <div id="vprev"></div>
-      <div><button class="primary" id="vsub" disabled>Log warning</button></div>
+      <div class="row"><button class="primary" id="vsub" disabled>Log warning</button><span class="small muted" id="vhint" aria-live="polite">Pick a student and an offence.</span></div>
     </form>
     <section id="vhist"><h2>History</h2><p class="muted">Pick a student to see their warnings.</p></section>
   </div>`;
   const update = async () => {
     $("#vsub").disabled = !(st.student && st.offence);
+    $("#vhint").textContent = !st.student ? (st.offence ? "Pick a student." : "Pick a student and an offence.") : !st.offence ? "Pick an offence." : "";
     if (!st.student || !st.offence) { $("#vprev").innerHTML = ""; return; }
     const p = await api(`/api/warnings/preview?student_id=${encodeURIComponent(st.student.id)}&offence=${encodeURIComponent(st.offence)}`);
     const n = p.after.level, f = p.rule === "same" ? ` for ${esc(st.offence)}` : "";
@@ -422,9 +547,9 @@ async function pageBook(el, attachTo) {
   <section><h1>${attach ? "Attach signed slip" : "Submit a booking"}</h1>
     <p class="muted">${attach ? `For ${who(attach)}, booked through VWTS.` : "Photograph both sides of the signed slip. Lay it flat with the whole slip in the photo."}</p></section>
   <section class="photo-in">
-    ${["front", "back"].map(k => `<div><span class="small muted">${k === "front" ? "Front" : "Back"}</span><div class="drop" id="d-${k}"><span>Tap to add photo</span><input type="file" accept="image/jpeg,image/png,image/*" capture="environment" id="f-${k}"></div></div>`).join("")}
+    ${["front", "back"].map(k => `<div><span class="small muted">${k === "front" ? "Front" : "Back"}</span><div class="drop" id="d-${k}"><span>Tap to add photo</span><input type="file" accept="image/jpeg,image/png,image/*" id="f-${k}"></div></div>`).join("")}
   </section>
-  <div class="row"><button class="primary" id="read" disabled>Read slip</button><button class="link" id="manual">Type it in without photos</button></div>
+  <div class="row"><button class="primary" id="read" disabled>Read slip</button><span class="small muted" id="rhint">Add the front photo first.</span><button class="link" id="manual">Type it in without photos</button></div>
   <div id="readout"></div>
   <form id="bf" hidden></form>`;
   ["front", "back"].forEach(k => pageBookRebind(k, st));
@@ -453,8 +578,8 @@ async function shrink(f, max = 2400) {
 function pageBookRebind(k, st) {
   $("#f-" + k).onchange = e => {
     const f = e.target.files[0]; if (!f) return; st[k] = f;
-    $("#d-" + k).innerHTML = `<img src="${URL.createObjectURL(f)}" alt="${k} of slip"><input type="file" accept="image/jpeg,image/png,image/*" capture="environment" id="f-${k}">`;
-    pageBookRebind(k, st); $("#read").disabled = !st.front;
+    $("#d-" + k).innerHTML = `<img src="${URL.createObjectURL(f)}" alt="${k} of slip"><input type="file" accept="image/jpeg,image/png,image/*" id="f-${k}">`;
+    pageBookRebind(k, st); $("#read").disabled = !st.front; $("#rhint").hidden = !!st.front;
   };
 }
 function showReading(st) {
@@ -800,14 +925,33 @@ async function pageStudent(el, id) {
 /* ---------------- rosters ---------------- */
 let RO_TAB = "mine", RO_WEEK = 1, RO_DATE = "", RO_SYNC = true, RO_FROM = "", RO_TO = "";
 const localDay = () => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`; };
-const ATT_LABEL = { present: "Present", late: "Late", absent: "Absent, no valid reason", absent_valid: "Absent, valid reason" };
-function attCtl(duty, name, on, label) {
-  const abs = on === "absent" || on === "absent_valid";
-  return `<span class="attctl" data-duty="${esc(duty)}" data-name="${esc(name)}" data-on="${on || ""}">${label ? `<span class="attlbl">${esc(label)}</span>` : ""}<span class="att">
-    <button type="button" class="present${on === "present" ? " on" : ""}" data-st="present" title="Present" aria-label="Present" aria-pressed="${on === "present"}">P</button>
-    <button type="button" class="late${on === "late" ? " on" : ""}" data-st="late" title="Late" aria-label="Late" aria-pressed="${on === "late"}">L</button>
-    <button type="button" class="absent${abs ? " on" : ""}" data-st="absent" title="Absent" aria-label="Absent" aria-pressed="${abs}">A</button></span>
-    ${abs ? `<span class="attwhy"><button type="button" class="${on === "absent_valid" ? "on" : ""}" data-st="absent_valid">Valid reason</button><button type="button" class="${on === "absent" ? "on" : ""}" data-st="absent">No valid reason</button></span>` : ""}</span>`;
+const ATT_LABEL = { present: "Present", late: "Late", late_valid: "Late, valid reason", absent: "Absent, no valid reason", absent_valid: "Absent, valid reason" };
+const attBase = on => (on || "").replace("_valid", "");
+// P / L / A beside a name. Absent (and late, where lateReason is set) shows a dropdown for a valid or invalid reason.
+function attCtl(duty, name, on, label, lateReason) {
+  const base = attBase(on), valid = (on || "").endsWith("_valid"), why = base === "absent" || (lateReason && base === "late");
+  const b = (k, t, title) => `<button type="button" class="${k}${base === k ? " on" : ""}" data-st="${k}" title="${title}" aria-label="${title}" aria-pressed="${base === k}">${t}</button>`;
+  return `<span class="attctl" data-duty="${esc(duty)}" data-name="${esc(name)}" data-on="${on || ""}" data-late="${lateReason ? 1 : 0}">${label ? `<span class="attlbl">${esc(label)}</span>` : ""}<span class="att">${b("present", "P", "Present")}${b("late", "L", "Late")}${b("absent", "A", "Absent")}</span>
+    ${why ? `<select class="attwhy" aria-label="Reason"><option value="">No valid reason</option><option value="valid" ${valid ? "selected" : ""}>Valid reason</option></select>` : ""}</span>`;
+}
+// One handler for a whole page: the controls are redrawn in place, and save(duty, name, status) stores it (it throws if the server says no).
+function attBind(root, save, after) {
+  const apply = async (box, st) => {
+    const duty = box.dataset.duty, name = box.dataset.name, label = box.querySelector(".attlbl")?.textContent || "";
+    box.outerHTML = attCtl(duty, name, st, label, box.dataset.late === "1");          // answer at once; undo if the server says no
+    after && after(duty, name, st);
+    try { await save(duty, name, st); } catch (err) { toast(err.message || "Couldn't save that", "bad"); render(); }
+  };
+  root.onclick = e => {
+    const btn = e.target.closest(".attctl .att button"); if (!btn) return;
+    const box = btn.closest(".attctl"), was = box.dataset.on, pick = btn.dataset.st;
+    apply(box, attBase(was) === pick ? "" : pick);                                       // tap the lit one again to clear
+  };
+  root.onchange = e => {
+    const sel = e.target.closest(".attctl select.attwhy"); if (!sel) return;
+    const box = sel.closest(".attctl");
+    apply(box, attBase(box.dataset.on) + (sel.value === "valid" ? "_valid" : ""));
+  };
 }
 async function pageRosters(el) {
   if (!RO_DATE) RO_DATE = localDay();
@@ -818,7 +962,8 @@ async function pageRosters(el) {
   const wrongWeek = mark && ["rs", "pit"].includes(RO_TAB) && d.week && d.week !== RO_WEEK;      // the week on screen isn't the week of the chosen date
   const markOn = mark && !weekend && !wrongWeek;
   const ctl = (duty, name, label) => attCtl(duty, name, att[`${duty}|${name}`], label);
-  const who = (duty, name) => markOn ? `<span class="who"><span>${esc(name)}</span>${RO_TAB === "pit" && duty === "pit" ? `<span class="attgrp">${ctl("pit", name, "Duty")}${ctl("pit-flag", name, "Flag raising")}</span>` : ctl(duty, name, "")}</span>` : esc(name);
+  const who = (duty, name) => markOn ? `<span class="dwho"><span>${esc(name)}</span>${ctl(duty, name, "")}</span>` : esc(name);
+  const isFlag = p => /flag/i.test(p.location);          // the "Flagraisers" post of the morning duty roster
   const dateBar = mark && RO_TAB !== "mine" ? `<div class="attbar"><label>Attendance for<input type="date" id="ro-d" value="${esc(RO_DATE)}"></label><span class="small muted">${weekend ? "No duty on weekends." : `${esc(d.weekday)}${d.holiday ? ", school holiday: no duty." : (d.term ? `, ${esc(d.term)}${d.week ? ` week ${d.week}` : " (not the term this roster is for)"}.` : ".")} Tap P, L or A beside a name; for A, choose with or without a valid reason. Tap again to clear.`}</span></div>` : "";
   const tabs = [["mine", "My duties"], ["rs", "Morning duty"], ["pit", "PIT morning duty"], ["break", "Break duty"], ...(isManager() ? [["att", "Attendance"]] : [])];
   const weeks = [...new Set(d.posts.map(p => p.week))].sort((a, b) => a - b);
@@ -827,8 +972,13 @@ async function pageRosters(el) {
   let html = "";
   if (RO_TAB === "mine") html = d.mine.length ? tbl(["When", "Duty", "Where"], d.mine.map(m => [esc(m.when), esc(m.duty), esc(m.where)])) : (d.posts.length || d.break.length || d.ic.length ? `<p class="muted">You're not on this roster, or your name is spelt differently there than on your account (${esc(ME.name)}).</p>` : `<p class="muted">No roster has been loaded yet.${isManager() ? ` Import it in <a href="#admin">Admin</a> → Name list & rosters.` : " Ask an exco member to import it."}</p>`);
   else if (RO_TAB === "rs" || RO_TAB === "pit") {
-    const byLoc = {}; d.posts.filter(p => p.kind === RO_TAB && p.week === RO_WEEK).forEach(p => (byLoc[p.location] ||= []).push(who(RO_TAB, p.prefect_name)));
+    const byLoc = {}; d.posts.filter(p => p.kind === RO_TAB && p.week === RO_WEEK).forEach(p => (byLoc[p.location] ||= []).push(RO_TAB === "rs" && isFlag(p) ? (markOn ? `<span class="who"><span>${esc(p.prefect_name)}</span></span>` : esc(p.prefect_name)) : who(RO_TAB, p.prefect_name)));
     html = dateBar + `<label id="wk-field">Week<select id="wk">${weeks.map(w => `<option ${w === RO_WEEK ? "selected" : ""}>${w}</option>`).join("")}</select></label>` + tbl(["Post", "Prefects"], Object.entries(byLoc).map(([l, n]) => [esc(l), n.join(mark && !weekend ? "" : ", ")]));
+    if (RO_TAB === "pit") {                                  // the flag raisers do it during PIT, so their attendance is taken here, not for everyone on PIT duty
+      const fr = d.posts.filter(p => p.kind === "rs" && isFlag(p) && p.week === RO_WEEK);
+      if (fr.length) html += `<h3>Flag raising</h3>` + tbl(["Post", "Prefects"], [[esc(fr[0].location), fr.map(p => who("flag", p.prefect_name)).join(markOn ? "" : ", ")]]);
+    }
+    if (RO_TAB === "rs" && markOn && d.posts.some(p => p.kind === "rs" && isFlag(p) && p.week === RO_WEEK)) html += `<p class="small muted">Flag raisers' attendance is taken on the PIT morning duty tab, since they do it during PIT.</p>`;
     if (wrongWeek) html += `<p class="small muted">Showing week ${RO_WEEK}; ${esc(RO_DATE)} is in week ${d.week}, so attendance is hidden here.</p>`;
   } else if (RO_TAB === "break") {
     const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
@@ -851,20 +1001,61 @@ async function pageRosters(el) {
   const rng = () => { if ($("#at-f").value && $("#at-t").value) { RO_FROM = $("#at-f").value; RO_TO = $("#at-t").value; render(); } };
   $("#at-f") && ($("#at-f").onchange = rng); $("#at-t") && ($("#at-t").onchange = rng);
   $("#ro-d") && ($("#ro-d").onchange = e => { if (e.target.value) { RO_DATE = e.target.value; RO_SYNC = true; render(); } });
-  el.onclick = async e => {                                                  // one handler for the whole page: the controls are redrawn in place
-    const btn = e.target.closest(".attctl button"), box = btn && btn.closest(".attctl"); if (!btn) return;
-    const was = box.dataset.on, pick = btn.dataset.st, isAbs = x => x === "absent" || x === "absent_valid";
-    let st = pick;
-    if (btn.closest(".attwhy")) st = pick;                                   // choosing the reason keeps it absent
-    else if (pick === "absent") st = isAbs(was) ? "" : "absent";             // A: absent without a valid reason until told otherwise; tap again to clear
-    else st = was === pick ? "" : pick;
-    const label = box.querySelector(".attlbl")?.textContent || "";
-    const paint = v => { box.outerHTML = attCtl(box.dataset.duty, box.dataset.name, v, label); };
-    const keep = { duty: box.dataset.duty, name: box.dataset.name };
-    paint(st);                                                             // answer at once; undo if the server says no
-    try { await api("/api/attendance", { method: "POST", json: { date: RO_DATE, duty: keep.duty, prefect_name: keep.name, status: st } }); }
-    catch (err) { toast(err.message || "Couldn't save that", "bad"); render(); }
-  };
+  attBind(el, (duty, name, st) => api("/api/attendance", { method: "POST", json: { date: RO_DATE, duty, prefect_name: name, status: st } }));
+}
+
+/* ---------------- board meetings ---------------- */
+let MT_TAB = "agenda";
+async function pageMeetings(el) {
+  const d = await api("/api/meetings"), up = d.meetings.filter(m => (m.end_date || m.date) >= d.today), past = d.meetings.filter(m => (m.end_date || m.date) < d.today).reverse();
+  const row = (m, i) => `<a class="mt-row${i === 0 && up.includes(m) ? " soon" : ""}" href="#meeting/${m.id}"><span class="mt-date"><b>${dateOf(m.date).getDate()}</b>${MON[dateOf(m.date).getMonth()]}</span>
+    <span class="mt-main"><b>${esc(m.title)}</b><span class="small muted">${DAYN[dateOf(m.date).getDay()]}${m.time ? " · " + esc(m.time) : ""}${m.note ? " · " + esc(m.note) : ""}</span></span><span class="mt-go" aria-hidden="true"></span></a>`;
+  el.innerHTML = `<div class="mt-wrap"><h1>Meetings</h1>
+    ${up.length ? `<h2>Upcoming</h2><div class="mt-list">${up.map(row).join("")}</div>` : `<p class="muted">Nothing coming up. Add an event on the Calendar and it gets a page here.</p>`}
+    ${past.length ? `<h2>Past</h2><div class="mt-list">${past.map(row).join("")}</div>` : ""}</div>`;
+}
+async function pageMeeting(el, id) {
+  const d = await api("/api/meetings/" + id), ev = d.event, has = d.groups.length > 0;
+  if (!has && MT_TAB === "att") MT_TAB = "agenda";
+  const state = {}; d.groups.forEach(g => g.members.forEach(m => state[m.id] = m.status));
+  const count = g => { const c = { present: 0, late: 0, absent: 0, none: 0 }; g.members.forEach(m => { c[attBase(state[m.id]) || "none"]++; }); return c; };
+  const tally = g => { const c = count(g); return `<span class="pill ok">${c.present} present</span><span class="pill">${c.late} late</span><span class="pill bad">${c.absent} absent</span>${c.none ? `<span class="pill dim">${c.none} to mark</span>` : ""}`; };
+  const aud = { board: "Whole board", me: "Just you", dept: d.audience, wc: `${d.audience} (working comm)` }[d.scope] || "";
+  const when = [`${DAYN[dateOf(ev.date).getDay()]} ${fmtD(ev.date)}${ev.end_date ? " – " + fmtD(ev.end_date) : ""}`, ev.time && esc(ev.time), ev.note && esc(ev.note)].filter(Boolean).join(" · ");
+  const agenda = d.can_edit
+    ? `<textarea id="m-ag" rows="12" maxlength="6000" placeholder="1. Opening and attendance&#10;2. Matters arising&#10;3. …">${esc(d.agenda)}</textarea><div class="row"><button class="primary" id="m-save">Save agenda</button></div>`
+    : (d.agenda ? `<p class="agenda">${esc(d.agenda)}</p>` : `<p class="muted">No agenda has been added yet.</p>`);
+  const mat = () => `${d.items.length ? `<div class="mt-items">${d.items.map(it => `<div class="mt-item"><div class="mt-ic" aria-hidden="true">${navIcon(it.file_name ? "records" : it.url ? "link" : "rosters")}</div>
+      <div class="mt-it"><b>${it.file_name ? `<a href="/api/meetings/${ev.id}/items/${it.id}/file">${esc(it.title)}</a>` : it.url ? `<a href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">${esc(it.title)}</a>` : esc(it.title)}</b>
+        ${it.file_name && it.file_name !== it.title ? `<span class="small muted">${esc(it.file_name)}</span>` : ""}${it.url && !it.file_name ? `<span class="small muted">${esc(it.url.replace(/^https?:\/\//, "").slice(0, 60))}</span>` : ""}
+        ${it.note ? `<span class="agenda small">${esc(it.note)}</span>` : ""}</div>${d.can_edit ? `<button class="link danger" data-di="${it.id}">Remove</button>` : ""}</div>`).join("")}</div>` : `<p class="muted">${d.can_edit ? "Nothing here yet. Add the files, links and directions people need on the day." : "Nothing has been added yet."}</p>`}
+    ${d.can_edit ? `<form id="m-add" class="mt-add"><h3>Add something</h3>
+      <label>Title<input id="mi-t" maxlength="200" placeholder="e.g. Term 4 budget"></label>
+      <label>Link (optional)<input id="mi-u" inputmode="url" maxlength="500" placeholder="https://drive.google.com/…"></label>
+      <label>Note or directions (optional)<textarea id="mi-n" rows="3" maxlength="2000" placeholder="e.g. Folder is under Shared drive > Board > 2026"></textarea></label>
+      <label>File (optional, up to 15 MB)<input id="mi-f" type="file"></label>
+      <div id="mi-err"></div><div><button class="primary">Add</button></div></form>` : ""}`;
+  const att = () => `<p class="small muted">${d.can_edit ? "Each standing comm's chair or sec takes their own comm's attendance; you can take any." : "You take attendance for your own standing comm."} For late or absent, pick whether the reason is valid.</p>
+    ${d.groups.map((g, i) => `<div class="mgroup" data-g="${i}"><div class="mghead"><h3>${esc(g.dept)}</h3><span class="mtally">${tally(g)}</span><button class="link" data-all="${i}">Mark all present</button></div>
+      ${g.members.map(m => `<div class="mrow"><span class="mname">${esc(m.name)}${m.position ? `<span class="small muted"> ${esc(m.position)}</span>` : ""}</span>${attCtl("m", m.id, m.status, "", true)}</div>`).join("")}</div>`).join("")}`;
+  el.innerHTML = `<div class="meeting"><a href="#meetings" class="back">Meetings</a>
+    <div class="mt-head"><div><h1>${esc(ev.title)}</h1><p class="muted">${when}</p>${aud ? `<p class="small muted">For: ${esc(aud)}</p>` : ""}</div>${d.can_edit && has ? `<a class="btn" href="/api/meetings/${ev.id}/attendance.csv">Download CSV</a>` : ""}</div>
+    <div class="tabs"><button data-mt="agenda" class="${MT_TAB === "agenda" ? "on" : ""}">Agenda</button><button data-mt="mat" class="${MT_TAB === "mat" ? "on" : ""}">Materials${d.items.length ? ` <span class="small muted">${d.items.length}</span>` : ""}</button>${has ? `<button data-mt="att" class="${MT_TAB === "att" ? "on" : ""}">Attendance</button>` : ""}</div>
+    <div class="mt-body">${MT_TAB === "att" && has ? att() : MT_TAB === "mat" ? mat() : agenda}</div></div>`;
+  $$("[data-mt]").forEach(b => b.onclick = () => { MT_TAB = b.dataset.mt; pageMeeting(el, id); });
+  $("#m-save") && ($("#m-save").onclick = async () => { try { await api(`/api/meetings/${ev.id}/agenda`, { method: "PUT", json: { agenda: $("#m-ag").value } }); toast("Agenda saved"); } catch (err) { toast(err.message, "bad"); } });
+  $("#m-add") && ($("#m-add").onsubmit = async e => { e.preventDefault();
+    const fd = new FormData(); fd.append("title", $("#mi-t").value); fd.append("url", $("#mi-u").value); fd.append("note", $("#mi-n").value); const f = $("#mi-f").files[0]; if (f) fd.append("file", f);
+    await working($("#m-add .primary"), async () => { try { await api(`/api/meetings/${ev.id}/items`, { method: "POST", body: fd }); toast("Added"); pageMeeting(el, id); } catch (err) { $("#mi-err").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; } }); });
+  $$("[data-di]").forEach(b => b.onclick = async () => { if (!confirm("Remove this from the meeting?")) return; try { await api(`/api/meetings/${ev.id}/items/${b.dataset.di}`, { method: "DELETE" }); pageMeeting(el, id); } catch (err) { toast(err.message, "bad"); } });
+  if (MT_TAB !== "att" || !has) return;
+  const refresh = () => $$(".mgroup").forEach(box => { box.querySelector(".mtally").innerHTML = tally(d.groups[+box.dataset.g]); });
+  attBind(el, (_, uid, st) => api(`/api/meetings/${ev.id}/attendance`, { method: "POST", json: { user_id: uid, status: st } }), (_, uid, st) => { state[uid] = st; refresh(); });
+  $$("[data-all]").forEach(b => b.onclick = async () => {
+    const g = d.groups[+b.dataset.all], todo = g.members.filter(m => attBase(state[m.id]) !== "present");
+    try { await Promise.all(todo.map(m => api(`/api/meetings/${ev.id}/attendance`, { method: "POST", json: { user_id: m.id, status: "present" } }))); todo.forEach(m => { m.status = "present"; }); pageMeeting(el, id); }
+    catch (err) { toast(err.message, "bad"); }
+  });
 }
 
 /* ---------------- admin ---------------- */

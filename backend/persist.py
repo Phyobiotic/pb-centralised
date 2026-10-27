@@ -43,7 +43,8 @@ def enabled() -> bool:
 
 
 def _request(method: str, path: str, data: bytes | None = None, headers: dict | None = None) -> bytes:   # tests replace this
-    h = {"apikey": config.SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {config.SUPABASE_SERVICE_KEY}", **(headers or {})}
+    k = config.SUPABASE_SERVICE_KEY
+    h = {"apikey": k, **({"Authorization": f"Bearer {k}"} if k.startswith("eyJ") else {}), **(headers or {})}   # the newer sb_secret_ keys aren't JWTs: apikey alone
     req = urllib.request.Request(config.SUPABASE_URL + "/storage/v1/" + path, data=data, headers=h, method=method)
     with urllib.request.urlopen(req, timeout=60) as r:
         return r.read()
@@ -190,7 +191,11 @@ def sync_once():
                     pass
                 _state.pop(key, None)
         except Exception as e:
-            code = f" HTTP {e.code} {e.reason}" if isinstance(e, urllib.error.HTTPError) else (f" {e.reason}" if isinstance(e, urllib.error.URLError) else "")
+            try:
+                body = e.read(300).decode("utf8", "replace") if isinstance(e, urllib.error.HTTPError) else ""
+            except Exception:
+                body = ""
+            code = f" HTTP {e.code} {e.reason} {body}" if isinstance(e, urllib.error.HTTPError) else (f" {e.reason}" if isinstance(e, urllib.error.URLError) else "")
             log.error("sync failed (%s%s); will try again", type(e).__name__, code)   # never the key
 
 
