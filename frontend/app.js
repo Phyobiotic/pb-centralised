@@ -29,7 +29,24 @@ const ICON = {
 };
 const icon = k => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[k]}</svg>`;
 
-function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), 3000); }
+function toast(msg, kind = "") {
+  const t = $("#toast"); t.textContent = msg; t.className = kind; t.hidden = false; clearTimeout(t._h);
+  void t.offsetWidth; t.classList.add("in");   // replay the entrance when a second toast lands on the first
+  t._h = setTimeout(() => { t.classList.remove("in"); t._h = setTimeout(() => (t.hidden = true), 180); }, kind === "bad" ? 5000 : 3000);
+}
+// A two-step button (delete, remove): the first press arms it, and it relaxes on its own if left alone.
+function armed(btn, armedText, act) {
+  btn.onclick = () => {
+    if (btn.dataset.armed === "1") { clearTimeout(btn._a); return act(); }
+    const was = btn.textContent; btn.dataset.armed = "1"; btn.textContent = armedText;
+    btn._a = setTimeout(() => { btn.dataset.armed = ""; btn.textContent = was; }, 3500);
+  };
+}
+// Hold a submit button while its request is in flight, so a double tap can't send twice.
+async function working(btn, fn) {
+  if (btn) { btn.disabled = true; btn.setAttribute("aria-busy", "true"); }
+  try { return await fn(); } finally { if (btn) { btn.disabled = false; btn.removeAttribute("aria-busy"); } }
+}
 
 let RID = 0;   // counts page loads; a page that was slow to load is dropped if the prefect has already moved on
 // Pages revisited within a minute show instantly from here and refresh quietly behind the scenes; any write clears it.
@@ -103,9 +120,11 @@ function nav(cur) {
   const items = !ME ? [] : [
     "dash", ...(isPrefect() ? ["book", "vwts"] : []), ...(hasPower() ? ["slips"] : []), "records", "rosters", "calendar", ...(isManager() || isStandards() ? ["admin"] : []),
   ];
-  $("#nav").innerHTML = items.map(k => `<a href="#${k}" class="${k === cur ? "on" : ""}">${PAGES[k].t}</a>`).join("") +
-    (ME ? `<a href="#" id="signout">Sign out</a>` : `<a href="#login" class="${cur === "login" ? "on" : ""}">Sign in</a>`);
-  $("#nav a.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });   // on a phone the menu scrolls; keep this page's link in view
+  const here = { booking: hasPower() ? "slips" : "records", student: "records" }[cur] || cur;   // a booking or student belongs to the list it was opened from
+  const on = k => k === here ? ` class="on" aria-current="page"` : "";
+  $("#nav").innerHTML = items.map(k => `<a href="#${k}"${on(k)}>${PAGES[k].t}</a>`).join("") +
+    (ME ? `<span class="sep" aria-hidden="true"></span><a href="#" id="signout" class="out">Sign out</a>` : `<a href="#login"${on("login")}>Sign in</a>`);
+  $("#nav a.on")?.scrollIntoView({ block: "nearest", inline: "center" });   // on a phone the menu scrolls; keep this page's link in view
   $("#signout")?.addEventListener("click", async e => { e.preventDefault(); await api("/api/logout", { method: "POST" }); ME = null; location.hash = "login"; });
 }
 async function render() {
@@ -114,20 +133,30 @@ async function render() {
   const P = PAGES[page] || (ME ? PAGES.dash : PAGES.login);   // an old #home link lands on the dashboard (or the sign-in page)
   if (P.auth && !ME) { location.hash = "login"; return; }
   if (ME?.must_change_password && page !== "password") { location.hash = "password"; return; }
-  if (P.can && !P.can()) { $("#app").innerHTML = `<p>Your account can't open this page.</p>`; nav(page); return; }
+  const app = $("#app"), key = page + "/" + arg, moved = key !== LAST;   // tabs, month arrows and filters redraw the same page: no entrance, no jump to the top
+  app.toggleAttribute("data-same", !moved);
+  if (P.can && !P.can()) { LAST = key; app.innerHTML = `<section class="narrow"><h1>Not available</h1><p class="muted">Your account can't open this page.</p><div><a class="btn" href="#dash">Back to the dashboard</a></div></section>`; nav(page); return; }
   nav(page);
   document.title = `${P.t} · RIPB Hub`;
-  const app = $("#app"); app.classList.add("busy");
+  app.classList.add("busy"); $("#progress").classList.add("on");
   try { await P.f(app, arg); }
-  catch (e) { if (e.stale || my !== RID) return; $("#app").innerHTML = `<div class="note bad">${esc(e.message)}</div>`; }
-  if (my === RID) { app.classList.remove("busy"); window.scrollTo(0, 0); }
+  catch (e) {
+    if (e.stale || my !== RID) return;
+    app.innerHTML = `<section class="narrow"><div class="note bad">${esc(e.message)}</div><div><button id="retry">Try again</button></div></section>`;
+    $("#retry").onclick = () => render();
+  }
+  if (my === RID) {
+    app.classList.remove("busy"); $("#progress").classList.remove("on"); LAST = key;
+    if (moved) { window.scrollTo(0, 0); app.focus({ preventScroll: true }); }   // keyboard and screen-reader users start at the top of the new page
+  }
 }
+let LAST = "";
 window.addEventListener("hashchange", render);
 // Once the first page is up, quietly fetch the other pages' data so moving around is instant.
 function prefetch() {
   if (!ME) return;
   const m = CAL_MONTH || today().slice(0, 8) + "01", { gridStart, gridEnd } = calRange(m);
-  const urls = ["/api/dashboard", `/api/calendar?from=${gridStart}&to=${gridEnd}`, "/api/rosters", "/api/news",
+  const urls = ["/api/dashboard", `/api/calendar?from=${gridStart}&to=${gridEnd}`, `/api/rosters?date=${localDay()}`, "/api/news",
     ...(isPrefect() || hasPower() ? ["/api/warnings", "/api/bookings"] : []), ...(isManager() ? ["/api/admin/users", "/api/admin/settings"] : [])];
   let i = 0;
   const next = () => { if (i < urls.length) api(urls[i++]).catch(() => {}).finally(() => setTimeout(next, 250)); };
@@ -228,8 +257,8 @@ async function pageCalendar(el) {
     $("#c-x").onclick = close;
     $("#c-add2") && ($("#c-add2").onclick = () => openAdd(day));
     $$("[data-del]", dlg).forEach(b => b.onclick = async () => {
-      if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "Tap again to delete"; return; }
-      try { await api("/api/events/" + b.dataset.del, { method: "DELETE" }); close(); toast("Event deleted"); render(); } catch (err) { toast(err.message); }
+      armed(b, "Tap again to delete", async () => { try { await api("/api/events/" + b.dataset.del, { method: "DELETE" }); close(); toast("Event deleted"); render(); } catch (err) { toast(err.message, "bad"); } });
+      b.click();
     });
   };
   $$("[data-day]").forEach(c => { c.onclick = () => openDay(c.dataset.day); c.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openDay(c.dataset.day); } }; });
@@ -239,22 +268,28 @@ async function pageLogin(el) {
   el.innerHTML = `<section class="narrow"><h1>Sign in</h1><p class="muted">Use the account the board gave you.</p>
     <form id="lf" class="form stack"><label>Email<input id="em" type="email" autocomplete="username" required></label>
     <label>Password<input id="pw" type="password" autocomplete="current-password" required></label>
-    <div id="lerr"></div><div><button class="primary">Sign in</button></div></form></section>`;
+    <div id="lerr" aria-live="polite"></div><div><button class="primary">Sign in</button></div></form></section>`;
+  $("#em").focus({ preventScroll: true });
   $("#lf").onsubmit = async e => {
-    e.preventDefault();
-    try { await api("/api/login", { method: "POST", json: { email: $("#em").value, password: $("#pw").value } }); ME = (await api("/api/me")).user; location.hash = ME.must_change_password ? "password" : "dash"; }
-    catch (err) { $("#lerr").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; }
+    e.preventDefault(); $("#lerr").innerHTML = "";
+    await working($("#lf button"), async () => {
+      try { await api("/api/login", { method: "POST", json: { email: $("#em").value, password: $("#pw").value } }); ME = (await api("/api/me")).user; location.hash = ME.must_change_password ? "password" : "dash"; }
+      catch (err) { $("#lerr").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; $("#pw").select(); }
+    });
   };
 }
 async function pagePassword(el) {
   el.innerHTML = `<section class="narrow"><h1>Set your password</h1>${ME.must_change_password ? `<p class="muted">You're using a temporary password. Choose your own to continue.</p>` : ""}
     <form id="pf" class="form stack"><label>Current password<input id="cur" type="password" autocomplete="current-password" required></label>
     <label>New password<input id="new" type="password" autocomplete="new-password" minlength="10" required><span class="hint">At least 10 characters.</span></label>
-    <div id="perr"></div><div><button class="primary">Save password</button></div></form></section>`;
+    <div id="perr" aria-live="polite"></div><div><button class="primary">Save password</button></div></form></section>`;
+  $("#cur").focus({ preventScroll: true });
   $("#pf").onsubmit = async e => {
-    e.preventDefault();
-    try { await api("/api/password", { method: "POST", json: { current: $("#cur").value, new: $("#new").value } }); ME.must_change_password = 0; toast("Password saved"); location.hash = "dash"; }
-    catch (err) { $("#perr").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; }
+    e.preventDefault(); $("#perr").innerHTML = "";
+    await working($("#pf button"), async () => {
+      try { await api("/api/password", { method: "POST", json: { current: $("#cur").value, new: $("#new").value } }); ME.must_change_password = 0; toast("Password saved"); location.hash = "dash"; }
+      catch (err) { $("#perr").innerHTML = `<div class="note bad">${esc(err.message)}</div>`; }
+    });
   };
 }
 
@@ -374,7 +409,7 @@ async function pageVwts(el) {
         el.innerHTML = `<section><h1>Booking created</h1><div class="note bad">That was ${esc(st.student.name)}'s 3rd warning. The Teacher IC has been emailed.</div>
           <p>Next: give them a booking slip to sign, then photograph it.</p><div class="row"><a class="btn primary" href="#book/${r.booking.id}">Attach signed slip</a><a class="btn" href="#vwts" onclick="setTimeout(render)">Log another warning</a></div></section>`;
       } else { toast(`${r.level.label} logged for ${st.student.name}`); render(); }
-    } catch (err) { toast(err.message); $("#vsub").disabled = false; }
+    } catch (err) { toast(err.message, "bad"); $("#vsub").disabled = false; }
   };
 }
 
@@ -602,7 +637,7 @@ function dataGrid(root, { key, rows, cols, href, groups = [], sort, empty = "Not
       <tbody></tbody></table></div><div class="g-pager small"></div>`;
   const tbody = $("tbody", root);
   let view = [];
-  const row = r => `<tr${href ? ` class="go" data-h="${esc(href(r))}"` : ""}>${cols.map(c => `<td class="${c.type === "num" ? "num" : ""}">${cell(c, r)}</td>`).join("")}</tr>`;
+  const row = r => `<tr${href ? ` class="go" tabindex="0" data-h="${esc(href(r))}"` : ""}>${cols.map(c => `<td class="${c.type === "num" ? "num" : ""}">${cell(c, r)}</td>`).join("")}</tr>`;
   const draw = () => {
     view = sorted(rows.filter(pass));
     const filtered = st.q || Object.values(st.f).some(v => v);
@@ -625,7 +660,8 @@ function dataGrid(root, { key, rows, cols, href, groups = [], sort, empty = "Not
     }
     tbody.innerHTML = html;
     $(".g-pager", root).innerHTML = pager;
-    $$("tr[data-h]", tbody).forEach(tr => tr.onclick = e => { if (!e.target.closest("a, button")) location.hash = tr.dataset.h; });
+    $$("tr[data-h]", tbody).forEach(tr => { tr.onclick = e => { if (!e.target.closest("a, button")) location.hash = tr.dataset.h; };
+      tr.onkeydown = e => { if (e.key === "Enter" && e.target === tr) location.hash = tr.dataset.h; }; });
     $$("tr.grp", tbody).forEach(tr => tr.onclick = () => { const k = st.group + "|" + tr.dataset.g; const was = tr.classList.contains("open"); st.open[k] = !was; draw(); });
     $$("[data-pg]", root).forEach(b => b.onclick = () => { st.page += +b.dataset.pg; draw(); $(".grid-scroll", root).scrollTop = 0; });
   };
@@ -670,7 +706,7 @@ async function pageRecords(el) {
   if (!tabs.some(t => t[0] === REC_TAB)) REC_TAB = "bookings";
   el.innerHTML = `<section class="records"><h1>Records</h1>
     <div class="tabs">${tabs.map(([k, t]) => `<button data-t="${k}" class="${k === REC_TAB ? "on" : ""}">${t}</button>`).join("")}</div>
-    <div id="rb"><p class="muted">Loading…</p></div></section>`;
+    <div id="rb"><div class="skel" aria-busy="true"><i></i><i></i><i></i></div></div></section>`;
   $$("[data-t]").forEach(b => b.onclick = () => { REC_TAB = b.dataset.t; render(); });
   const rb = $("#rb");
   if (REC_TAB === "bookings") {
@@ -707,7 +743,7 @@ function slipTrack(b) {
 }
 async function pageBooking(el, id) {
   const { booking: b, can_process } = await api("/api/bookings/" + id);
-  const back = hasPower() ? `<a href="#slips" class="small">← Slips</a>` : `<a href="#records" class="small">← Records</a>`;
+  const back = hasPower() ? `<a href="#slips" class="back">Slips</a>` : `<a href="#records" class="back">Records</a>`;
   el.innerHTML = `
   <section>${back}<div class="row between"><h1>${who(b)}</h1>${bst(b.status)}</div><p class="muted">${b.source === "vwts" ? "Booking from VWTS" : "Booking slip"} · ${fmtD(b.date)}</p></section>
   ${slipTrack(b)}
@@ -752,26 +788,38 @@ async function pageSlips(el) {
 async function pageStudent(el, id) {
   const d = await api("/api/students/" + id);
   const s = d.student;
-  el.innerHTML = `<section><a href="#records" class="small">← Records</a><div class="row between"><h1>${who(s)}</h1>${lvl(s.level)}</div><p class="mono muted">${esc(s.student_no || "")}</p></section>
+  el.innerHTML = `<section><a href="#records" class="back">Records</a><div class="row between"><h1>${who(s)}</h1>${lvl(s.level)}</div><p class="mono muted">${esc(s.student_no || "")}</p></section>
   <div class="cols"><section><h2>Warnings</h2>${d.warnings.length ? `<div class="list">${d.warnings.map(w => `<div><span>${esc(w.offence)}<br><span class="small muted">${fmtD(w.date)} · ${esc(w.prefect_name)}${w.note ? " · " + esc(w.note) : ""}</span></span><span class="row small">${w.booking_id ? `<span class="muted">counted in a booking</span>` : isManager() ? `<button class="link danger" data-void="${w.id}">Remove</button>` : ""}</span></div>`).join("")}</div>` : `<p class="muted">None.</p>`}</section>
   <section><h2>${isTeacher() ? "Bookings" : "Your bookings"}</h2>${d.bookings.length ? `<div class="list">${d.bookings.map(b => `<a class="item" href="#booking/${b.id}"><span>${esc(b.offence || b.type)}<br><span class="small muted">${fmtD(b.date)} · ${esc(b.prefect_name)}</span></span>${bst(b.status)}</a>`).join("")}</div>` : `<p class="muted">None.</p>`}</section></div>`;
   $$("[data-void]").forEach(btn => btn.onclick = async () => {
-    if (btn.dataset.armed !== "1") { btn.dataset.armed = "1"; btn.textContent = "Tap again to remove"; return; }
-    try { await api(`/api/warnings/${btn.dataset.void}/void`, { method: "POST" }); toast("Warning removed"); render(); } catch (err) { toast(err.message); }
+    armed(btn, "Tap again to remove", async () => { try { await api(`/api/warnings/${btn.dataset.void}/void`, { method: "POST" }); toast("Warning removed"); render(); } catch (err) { toast(err.message, "bad"); } });
+    btn.click();
   });
 }
 
 /* ---------------- rosters ---------------- */
 let RO_TAB = "mine", RO_WEEK = 1, RO_DATE = "", RO_SYNC = true, RO_FROM = "", RO_TO = "";
 const localDay = () => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`; };
+const ATT_LABEL = { present: "Present", late: "Late", absent: "Absent, no valid reason", absent_valid: "Absent, valid reason" };
+function attCtl(duty, name, on, label) {
+  const abs = on === "absent" || on === "absent_valid";
+  return `<span class="attctl" data-duty="${esc(duty)}" data-name="${esc(name)}" data-on="${on || ""}">${label ? `<span class="attlbl">${esc(label)}</span>` : ""}<span class="att">
+    <button type="button" class="present${on === "present" ? " on" : ""}" data-st="present" title="Present" aria-label="Present" aria-pressed="${on === "present"}">P</button>
+    <button type="button" class="late${on === "late" ? " on" : ""}" data-st="late" title="Late" aria-label="Late" aria-pressed="${on === "late"}">L</button>
+    <button type="button" class="absent${abs ? " on" : ""}" data-st="absent" title="Absent" aria-label="Absent" aria-pressed="${abs}">A</button></span>
+    ${abs ? `<span class="attwhy"><button type="button" class="${on === "absent_valid" ? "on" : ""}" data-st="absent_valid">Valid reason</button><button type="button" class="${on === "absent" ? "on" : ""}" data-st="absent">No valid reason</button></span>` : ""}</span>`;
+}
 async function pageRosters(el) {
   if (!RO_DATE) RO_DATE = localDay();
-  const d = await api(isManager() ? `/api/rosters?date=${RO_DATE}` : "/api/rosters");
-  if (d.can_mark && d.week && RO_SYNC) { RO_WEEK = d.week; RO_SYNC = false; }
+  const d = await api(`/api/rosters?date=${RO_DATE}`);
+  if (d.week && RO_SYNC) { RO_WEEK = d.week; }
+  RO_SYNC = false;
   const mark = !!d.can_mark && !["mine", "att"].includes(RO_TAB), att = d.attendance || {}, weekend = d.weekday === "Saturday" || d.weekday === "Sunday";
-  const seg = (duty, name, on) => !mark || weekend ? "" : `<span class="att" data-duty="${esc(duty)}" data-name="${esc(name)}">${[["present", "P", "Present"], ["late", "L", "Late"], ["absent", "A", "Absent"]].map(([k, t, title]) => `<button type="button" class="${k}${on === k ? " on" : ""}" data-st="${k}" title="${title}" aria-label="${title}" aria-pressed="${on === k}">${t}</button>`).join("")}</span>`;
-  const who = (duty, name) => mark && !weekend ? `<span class="who"><span>${esc(name)}</span>${seg(duty, name, att[`${duty}|${name}`])}</span>` : esc(name);
-  const dateBar = mark && RO_TAB !== "mine" ? `<div class="attbar"><label>Attendance for<input type="date" id="ro-d" value="${esc(RO_DATE)}"></label><span class="small muted">${weekend ? "No duty on weekends." : `${esc(d.weekday)}${d.week ? `, week ${d.week}` : ""}. Tap P, L or A beside a name; tap again to clear.`}</span></div>` : "";
+  const wrongWeek = mark && ["rs", "pit"].includes(RO_TAB) && d.week && d.week !== RO_WEEK;      // the week on screen isn't the week of the chosen date
+  const markOn = mark && !weekend && !wrongWeek;
+  const ctl = (duty, name, label) => attCtl(duty, name, att[`${duty}|${name}`], label);
+  const who = (duty, name) => markOn ? `<span class="who"><span>${esc(name)}</span>${RO_TAB === "pit" && duty === "pit" ? `<span class="attgrp">${ctl("pit", name, "Duty")}${ctl("pit-flag", name, "Flag raising")}</span>` : ctl(duty, name, "")}</span>` : esc(name);
+  const dateBar = mark && RO_TAB !== "mine" ? `<div class="attbar"><label>Attendance for<input type="date" id="ro-d" value="${esc(RO_DATE)}"></label><span class="small muted">${weekend ? "No duty on weekends." : `${esc(d.weekday)}${d.holiday ? ", school holiday: no duty." : (d.term ? `, ${esc(d.term)}${d.week ? ` week ${d.week}` : " (not the term this roster is for)"}.` : ".")} Tap P, L or A beside a name; for A, choose with or without a valid reason. Tap again to clear.`}</span></div>` : "";
   const tabs = [["mine", "My duties"], ["rs", "Morning duty"], ["pit", "PIT morning duty"], ["break", "Break duty"], ...(isManager() ? [["att", "Attendance"]] : [])];
   const weeks = [...new Set(d.posts.map(p => p.week))].sort((a, b) => a - b);
   if (weeks.length && !weeks.includes(RO_WEEK)) RO_WEEK = weeks[0];
@@ -781,20 +829,20 @@ async function pageRosters(el) {
   else if (RO_TAB === "rs" || RO_TAB === "pit") {
     const byLoc = {}; d.posts.filter(p => p.kind === RO_TAB && p.week === RO_WEEK).forEach(p => (byLoc[p.location] ||= []).push(who(RO_TAB, p.prefect_name)));
     html = dateBar + `<label id="wk-field">Week<select id="wk">${weeks.map(w => `<option ${w === RO_WEEK ? "selected" : ""}>${w}</option>`).join("")}</select></label>` + tbl(["Post", "Prefects"], Object.entries(byLoc).map(([l, n]) => [esc(l), n.join(mark && !weekend ? "" : ", ")]));
-    if (mark && !weekend && d.week && d.week !== RO_WEEK) html = html.replace(/<span class="att"[\s\S]*?<\/span>/g, "") + `<p class="small muted">Showing week ${RO_WEEK}; ${esc(RO_DATE)} is in week ${d.week}, so attendance is hidden here.</p>`;
+    if (wrongWeek) html += `<p class="small muted">Showing week ${RO_WEEK}; ${esc(RO_DATE)} is in week ${d.week}, so attendance is hidden here.</p>`;
   } else if (RO_TAB === "break") {
     const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
-    html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(day === d.weekday ? `<span class="who"><span>${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span></span>${seg("break:" + x.slot, x.prefect_name, att[`break:${x.slot}|${x.prefect_name}`])}</span>` : `${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
+    html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(day === d.weekday && markOn ? `<span class="who"><span>${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span></span>${markOn ? ctl("break:" + x.slot, x.prefect_name, "") : ""}</span>` : `${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
       return `<h3>${day}</h3>` + tbl(["Time", "Prefects"], Object.entries(slots).sort().map(([s, n]) => [esc(s), n.join("<br>")])); }).join("") || tbl([], []);
     html = dateBar + html;
   } else if (RO_TAB === "att") {
     if (!RO_TO) { RO_TO = localDay(); const f = new Date(); f.setDate(f.getDate() - 30); RO_FROM = `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, "0")}-${String(f.getDate()).padStart(2, "0")}`; }
     const a = await api(`/api/attendance?from=${RO_FROM}&to=${RO_TO}`);
-    const st = { present: "Present", late: "Late", absent: "Absent" };
+    const st = ATT_LABEL;
     html = `<div class="attbar"><label>From<input type="date" id="at-f" value="${esc(RO_FROM)}"></label><label>To<input type="date" id="at-t" value="${esc(RO_TO)}"></label>
       <a class="btn" href="/api/attendance.csv?from=${RO_FROM}&to=${RO_TO}">Download CSV</a></div>`
-      + (a.log.length ? `<h3>By prefect</h3>` + tbl(["Prefect", "Present", "Late", "Absent"], a.people.map(p => [esc(p.prefect_name), p.present, p.late, p.absent]))
-        + `<h3>Every mark</h3>` + tbl(["Date", "Duty", "Prefect", "Status", "Marked by"], a.log.map(r => [esc(r.date), esc(r.duty_label), esc(r.prefect_name), `<span class="stat ${esc(r.status)}">${st[r.status] || ""}</span>`, esc(r.marked_by || "")]))
+      + (a.log.length ? `<h3>By prefect</h3>` + tbl(["Prefect", "Present", "Late", "Absent, no valid reason", "Absent, valid reason"], a.people.map(p => [esc(p.prefect_name), p.present, p.late, p.absent, p.valid]))
+        + `<h3>Every mark</h3>` + tbl(["Date", "Duty", "Prefect", "Status", "Marked by"], a.log.map(r => [esc(r.date), esc(r.duty_label), esc(r.prefect_name), `<span class="stat ${esc(r.status.split("_")[0])}">${st[r.status] || ""}</span>`, esc(r.marked_by || "")]))
         : `<p class="muted">No attendance marked between these dates. Mark it on the Morning duty and Break duty tabs.</p>`);
   }
   el.innerHTML = `<section class="rosters"><h1>Duty rosters</h1><div class="tabs">${tabs.map(([k, t]) => `<button data-t="${k}" class="${k === RO_TAB ? "on" : ""}">${t}</button>`).join("")}</div>${html}</section>`;
@@ -803,13 +851,20 @@ async function pageRosters(el) {
   const rng = () => { if ($("#at-f").value && $("#at-t").value) { RO_FROM = $("#at-f").value; RO_TO = $("#at-t").value; render(); } };
   $("#at-f") && ($("#at-f").onchange = rng); $("#at-t") && ($("#at-t").onchange = rng);
   $("#ro-d") && ($("#ro-d").onchange = e => { if (e.target.value) { RO_DATE = e.target.value; RO_SYNC = true; render(); } });
-  $$(".att button").forEach(b => b.onclick = async () => {
-    const box = b.parentElement, was = box.querySelector(".on")?.dataset.st || "", st = was === b.dataset.st ? "" : b.dataset.st;
-    const paint = v => box.querySelectorAll("button").forEach(x => { x.classList.toggle("on", x.dataset.st === v); x.setAttribute("aria-pressed", x.dataset.st === v); });
-    paint(st);                                                   // answer at once; undo if the server says no
-    try { await api("/api/attendance", { method: "POST", json: { date: RO_DATE, duty: box.dataset.duty, prefect_name: box.dataset.name, status: st } }); }
-    catch (e) { paint(was); toast(e.message || "Couldn't save that"); }
-  });
+  el.onclick = async e => {                                                  // one handler for the whole page: the controls are redrawn in place
+    const btn = e.target.closest(".attctl button"), box = btn && btn.closest(".attctl"); if (!btn) return;
+    const was = box.dataset.on, pick = btn.dataset.st, isAbs = x => x === "absent" || x === "absent_valid";
+    let st = pick;
+    if (btn.closest(".attwhy")) st = pick;                                   // choosing the reason keeps it absent
+    else if (pick === "absent") st = isAbs(was) ? "" : "absent";             // A: absent without a valid reason until told otherwise; tap again to clear
+    else st = was === pick ? "" : pick;
+    const label = box.querySelector(".attlbl")?.textContent || "";
+    const paint = v => { box.outerHTML = attCtl(box.dataset.duty, box.dataset.name, v, label); };
+    const keep = { duty: box.dataset.duty, name: box.dataset.name };
+    paint(st);                                                             // answer at once; undo if the server says no
+    try { await api("/api/attendance", { method: "POST", json: { date: RO_DATE, duty: keep.duty, prefect_name: keep.name, status: st } }); }
+    catch (err) { toast(err.message || "Couldn't save that", "bad"); render(); }
+  };
 }
 
 /* ---------------- admin ---------------- */
@@ -829,7 +884,7 @@ async function pageAdmin(el) {
       <h2>VWTS rule</h2>
       <label class="check"><input type="radio" name="rule" value="same" ${s.vwts_rule === "same" ? "checked" : ""}> 3 warnings for the same offence lead to a booking</label>
       <label class="check"><input type="radio" name="rule" value="any" ${s.vwts_rule === "any" ? "checked" : ""}> 3 warnings for any offences lead to a booking</label>
-      ${std ? "" : `<h2>Term</h2><label><span>Term starts <span class="hint">· Monday of week 1</span></span><input id="s-ts" type="date" value="${esc(s.term_start || "")}"><span class="hint">Turns roster weeks into dates, so prefects see their next duty on the dashboard and calendar. Change it each term.</span></label>
+      ${std ? "" : `<h2>Duty roster</h2><fieldset class="rterms"><legend>The loaded roster is used for</legend>${(d.terms || []).map(t => `<label class="check"><input type="checkbox" class="s-rt" value="${esc(t)}" ${(s.roster_term || "").split(",").includes(t) ? "checked" : ""}> ${esc(t)}</label>`).join("")}<span class="hint">Tick every term this roster covers (a roster is often reused). Weeks restart each term and holidays have no week, using the Raffles Institution calendar. Importing a roster ticks the current term. None ticked = any term.</span></fieldset>
       <h2>Teacher IC</h2><label>Name<input id="s-n" value="${esc(s.teacher_ic_name)}"></label><label>Email (bookings and tallies go here)<input id="s-e" type="email" value="${esc(s.teacher_ic_email)}"></label>`}
       <h2>Common phrases</h2><label>One per line<textarea id="s-p" rows="8">${esc(s.phrases || "")}</textarea>
         <span class="hint">Offences and phrases prefects often write. They're suggested in the Offence box, and the slip reader prefers their words when it's unsure.</span></label>
@@ -838,7 +893,11 @@ async function pageAdmin(el) {
       <dt>Cloud reader</dt><dd>${esc(o.cloud?.label || "off")}</dd><dt>Training data</dt><dd>${o.dataset.fields} fields, ${o.dataset.chars} characters from confirmed slips</dd><dt>Email sending</dt><dd>${o.smtp ? "SMTP on" : "off (emails are only listed here)"}</dd></dl>
       <p class="small muted">Retrain after more slips come in: <span class="mono">python -m backend.ocr.train</span></p>
       <h2>Totals</h2><p class="small">${d.counts.students} students · ${d.counts.warnings} warnings · ${d.counts.bookings} bookings · ${d.counts.users} accounts</p></section></div>`}`;
-    $("#sf").onsubmit = async e => { e.preventDefault(); await api("/api/admin/settings", { method: "PUT", json: { vwts_rule: $("input[name=rule]:checked").value, phrases: $("#s-p").value, ...(std ? {} : { teacher_ic_name: $("#s-n").value, teacher_ic_email: $("#s-e").value, term_start: $("#s-ts").value }) } }); toast("Settings saved"); };
+    $("#sf").onsubmit = async e => { e.preventDefault();
+      await working($("#sf .primary"), async () => {
+        try { await api("/api/admin/settings", { method: "PUT", json: { vwts_rule: $("input[name=rule]:checked").value, phrases: $("#s-p").value, ...(std ? {} : { teacher_ic_name: $("#s-n").value, teacher_ic_email: $("#s-e").value, roster_term: $$(".s-rt:checked").map(x => x.value).join(",") }) } }); toast("Settings saved"); }
+        catch (err) { toast(err.message, "bad"); }
+      }); };
   }
   if (AD_TAB === "data") {
     ab.innerHTML = `<div class="cols"><section><h2>Name list</h2><p class="small muted">The VWTS spreadsheet with "Year1 Namelist" to "Year4 Namelist" tabs.</p>
@@ -901,11 +960,11 @@ async function pageAdmin(el) {
       $$("[data-f]", row).forEach(el => el.onchange = async () => {
         const f = el.dataset.f, v = el.value;
         try { await patchUser(u.id, { [f]: v }, f === "role" ? "Role changed" : f === "dept" ? "Standing comm changed" : "Saved"); u[f] = v || null; drawTable(); }
-        catch (err) { toast(err.message); drawTable(); }
+        catch (err) { toast(err.message, "bad"); drawTable(); }
       });
-      $("[data-adm]", row) && ($("[data-adm]", row).onclick = async e => { try { const on = e.target.dataset.adm === "1"; await patchUser(u.id, { admin: on }, on ? "Now an admin" : "Admin removed"); u.admin = on; drawTable(); } catch (err) { toast(err.message); } });
-      $("[data-act]", row) && ($("[data-act]", row).onclick = async e => { try { const on = e.target.dataset.act === "1"; await patchUser(u.id, { active: on }); u.active = on ? 1 : 0; drawTable(); } catch (err) { toast(err.message); } });
-      $("[data-reset]", row).onclick = async () => { try { const r = await api("/api/admin/users/" + u.id, { method: "PATCH", json: { reset_password: true } }); showPw($("#upw"), r.temporary_password); } catch (err) { toast(err.message); } };
+      $("[data-adm]", row) && ($("[data-adm]", row).onclick = async e => { try { const on = e.target.dataset.adm === "1"; await patchUser(u.id, { admin: on }, on ? "Now an admin" : "Admin removed"); u.admin = on; drawTable(); } catch (err) { toast(err.message, "bad"); } });
+      $("[data-act]", row) && ($("[data-act]", row).onclick = async e => { try { const on = e.target.dataset.act === "1"; await patchUser(u.id, { active: on }); u.active = on ? 1 : 0; drawTable(); } catch (err) { toast(err.message, "bad"); } });
+      $("[data-reset]", row).onclick = async () => { try { const r = await api("/api/admin/users/" + u.id, { method: "PATCH", json: { reset_password: true } }); showPw($("#upw"), r.temporary_password); } catch (err) { toast(err.message, "bad"); } };
     };
     $("#uq").oninput = e => { UQ.q = e.target.value; UQ.page = 0; drawTable(); };
     $("#ud").onchange = e => { UQ.dept = e.target.value; UQ.page = 0; drawTable(); };

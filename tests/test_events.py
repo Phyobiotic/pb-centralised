@@ -294,13 +294,58 @@ def test_attendance_summary_and_csv():
     script = ATT_SCRIPT.replace('print("ok")', """
 assert mark(E, "absent").status_code == 200
 r = E.get("/api/attendance?from=2026-11-01&to=2026-11-30").json()
-assert r["people"] == [{"prefect_name": "Prefect A", "present": 0, "late": 0, "absent": 1}] and r["log"][0]["duty_label"] == "RS morning duty", r
+assert r["people"] == [{"prefect_name": "Prefect A", "present": 0, "late": 0, "absent": 1, "valid": 0}] and r["log"][0]["duty_label"] == "RS morning duty", r
 assert A.get("/api/attendance").status_code == 403 and A.get("/api/attendance.csv").status_code == 403
 csv = E.get("/api/attendance.csv?from=2026-11-01&to=2026-11-30").text
 assert "Prefect A" in csv and "absent" in csv and "RS morning duty" in csv
 assert E.get("/api/attendance?from=bad&to=2026-11-30").status_code == 400
+assert mark(E, "absent_valid").status_code == 200 and E.post("/api/attendance", json={"date": "2026-11-02", "duty": "pit-flag", "prefect_name": "Prefect A", "status": "late"}, headers=H).status_code == 200
+r = E.get("/api/attendance?from=2026-11-01&to=2026-11-30").json()
+assert r["people"][0]["valid"] == 1 and r["people"][0]["absent"] == 0 and r["people"][0]["late"] == 1 and {x["duty_label"] for x in r["log"]} == {"RS morning duty", "PIT flag raising"}, r
+assert "absent, valid reason" in E.get("/api/attendance.csv?from=2026-11-01&to=2026-11-30").text
 print("ok")""")
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
         r = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+WEEK_SCRIPT = r'''
+from starlette.testclient import TestClient
+from backend import cli, db
+from backend.app import app
+db.init()
+for em, nm, role in (("a@x.sg", "Prefect A", "prefect"), ("e@x.sg", "Exco E", "exco")):
+    cli.create_user(em, nm, role, password="password-123456", quiet=True)
+H = {"Origin": "http://testserver"}
+def login(em):
+    c = TestClient(app, base_url="http://testserver"); assert c.post("/api/login", json={"email": em, "password": "password-123456"}, headers=H).status_code == 200; return c
+A, E = login("a@x.sg"), login("e@x.sg")
+with db.tx() as con:
+    con.execute("INSERT INTO roster_posts(kind,week,location,prefect_name) VALUES ('rs',6,'Main Gate','Prefect A')")
+assert E.put("/api/admin/settings", json={"roster_term": "2026 Term 3,2026 Term 4"}, headers=H).status_code == 200
+assert E.put("/api/admin/settings", json={"roster_term": "2099 Term 9"}, headers=H).status_code == 400
+r = lambda c, d: c.get("/api/rosters?date=" + d).json()
+assert r(A, "2026-08-03")["week"] == 6 and r(A, "2026-08-03")["term"] == "Term 3"      # every signed-in user gets the week of the date
+assert r(A, "2026-09-09")["week"] is None and r(A, "2026-09-09")["holiday"] is True      # September holidays: no week
+assert r(A, "2026-10-27")["week"] == 7 and r(A, "2026-10-27")["term"] == "Term 4"       # the same roster is used in term 4, whose weeks restart
+assert r(A, "2026-11-02")["week"] is None and r(A, "2026-11-02")["term"] is None        # after the board's term 4 ends
+assert E.put("/api/admin/settings", json={"roster_term": "2026 Term 3"}, headers=H).status_code == 200
+assert r(A, "2026-10-27")["week"] is None and r(A, "2026-10-27")["term"] == "Term 4"    # a term this roster isn't for
+assert E.put("/api/admin/settings", json={"roster_term": "2026 Term 3,2026 Term 4"}, headers=H).status_code == 200
+assert "can_mark" not in r(A, "2026-08-03") and r(E, "2026-08-03")["can_mark"]
+cal = A.get("/api/calendar?from=2026-07-27&to=2026-08-02").json()["duties"]
+assert sorted({d["date"] for d in cal}) == [], cal                                         # wrong week (Jul 27 is week 5)
+cal = A.get("/api/calendar?from=2026-08-03&to=2026-08-09").json()["duties"]
+assert sorted({d["date"] for d in cal if d["duty"] == "RS morning duty"}) == ["2026-08-03", "2026-08-04", "2026-08-05", "2026-08-06", "2026-08-07"], cal
+assert A.get("/api/calendar?from=2026-11-02&to=2026-11-08").json()["duties"] == []         # nothing after term 4 ends
+assert A.get("/api/dashboard").status_code == 200
+print("ok")
+'''
+
+
+def test_roster_weeks_follow_the_term_calendar():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", WEEK_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr

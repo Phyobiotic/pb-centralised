@@ -28,7 +28,7 @@ from starlette.routing import Mount, Route
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
-from . import auth, config, db, importers, mailer, vwts
+from . import auth, config, db, importers, mailer, terms, vwts
 from .auth import MANAGERS, VWTS_ALL, require
 
 log = logging.getLogger("pb")
@@ -129,6 +129,7 @@ DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sun
 
 
 def _term_start(con) -> date | None:
+    """The Monday of week 1 set by hand in Admin: only used for years the term calendar (terms.py) doesn't list."""
     v = db.settings(con).get("term_start") or ""
     try:
         d = date.fromisoformat(v)
@@ -137,9 +138,41 @@ def _term_start(con) -> date | None:
         return None
 
 
+def _roster_terms(st: dict) -> set:
+    """The terms the loaded roster is used for, e.g. {'2026 Term 3', '2026 Term 4'} (a roster is often reused). Empty = any term."""
+    got = {x.strip() for x in (st.get("roster_term") or "").split(",") if x.strip()}
+    if got:
+        return got
+    try:
+        hit = terms.term_of(date.fromisoformat(st.get("term_start") or ""), upcoming=True)
+    except ValueError:
+        return set()
+    return {hit[0]} if hit else set()
+
+
+def week_fn(con):
+    """A function date -> the roster week number on that date, or None. Weeks restart each term; school holidays,
+    and terms the loaded roster isn't used for, have none."""
+    st = db.settings(con)
+    rt, legacy = _roster_terms(st), _term_start(con)
+
+    def f(d: date):
+        hit = terms.week_of(d)
+        if hit:
+            return hit[2] if (not rt or hit[0] in rt) else None
+        if legacy and d >= legacy and not terms.covers(d.year):
+            return (d - legacy).days // 7 + 1
+        return None
+    return f
+
+
 def term_week(con, d: date) -> int | None:
+    """The school week for display ('Week 5'), whatever roster is loaded."""
+    hit = terms.week_of(d)
+    if hit:
+        return hit[2]
     t = _term_start(con)
-    return (d - t).days // 7 + 1 if t and d >= t else None
+    return (d - t).days // 7 + 1 if t and d >= t and not terms.covers(d.year) else None
 
 
 def _slot_time(slot: str) -> str:
@@ -159,13 +192,13 @@ def my_duties(con, u: dict, start: date, end: date) -> dict:
     brk = [x for x in db.rows(con.execute("SELECT day, slot, location, prefect_name FROM roster_break")) if mine(x["prefect_name"])]
     weeks = [r[0] for r in con.execute("SELECT week FROM roster_posts UNION SELECT week FROM roster_ic")]
     last_week = max(weeks) if weeks else None
-    t0 = _term_start(con)             # read once: asking the database for it on every day cost a round trip each
-    known = t0 is not None
+    wkf = week_fn(con)                # read once: asking the database for it on every day cost a round trip each
+    known = terms.covers(start.year) or _term_start(con) is not None
     out = []
     d = start
     while d <= end:
         if d.weekday() < 5:
-            wk = (d - t0).days // 7 + 1 if t0 and d >= t0 else None
+            wk = wkf(d)
             if known and wk is not None and (last_week is None or wk <= last_week):
                 for p in posts:
                     if p["week"] == wk:
@@ -183,7 +216,7 @@ def my_duties(con, u: dict, start: date, end: date) -> dict:
         r.pop("sort")
         if r["where"].strip().lower() == r["duty"].lower():   # some roster rows name the post "Break duty"
             r["where"] = ""
-    return {"duties": out, "needs_term_start": not known and bool(posts or ics), "on_roster": bool(posts or ics or brk)}
+    return {"duties": out, "needs_term_start": not (terms.covers(date.today().year) or _term_start(con) is not None) and bool(posts or ics), "on_roster": bool(posts or ics or brk)}
 
 
 def _audience_sql(u: dict) -> tuple[str, list]:
@@ -275,8 +308,6 @@ async def calendar(request: Request):
         out = {"events": _events_between(con, a, b, u), "duties": []}
         if u and u["role"] != "teacher":
             out["duties"] = my_duties(con, u, da, dbb)["duties"]
-        ts = _term_start(con)
-        out["term_start"] = ts.isoformat() if ts else None
     return JSONResponse(out)
 
 
@@ -725,31 +756,32 @@ async def rosters(request: Request):
     mine += [{"when": f"Week {i['week']}", "duty": "Morning duty IC", "where": "All posts"} for i in ic if mine_fn(i["prefect_name"])]
     mine += [{"when": f"Every {x['day']}", "duty": f"Break duty {x['slot']}", "where": x["location"]} for x in brk if mine_fn(x["prefect_name"])]
     out = {"posts": posts, "break": brk, "ic": ic, "mine": mine}
+    day = s(request.query_params.get("date"), 10)
+    try:
+        day = date.fromisoformat(day).isoformat()
+    except ValueError:
+        day = date.today().isoformat()
+    d0 = date.fromisoformat(day)
+    with db.tx() as con:
+        wkf = week_fn(con)
+        att = db.rows(con.execute("SELECT duty, prefect_name, status FROM duty_attendance WHERE date = ?", (day,))) if auth.power(u) in MANAGERS else []
+    hit = terms.week_of(d0)
+    out.update({"date": day, "weekday": DAYS[d0.weekday()], "week": wkf(d0), "term": hit[1] if hit else None,    # the week to show: by the school calendar, none in holidays
+                "holiday": hit is None and terms.covers(d0.year) and d0.weekday() < 5})
     if auth.power(u) in MANAGERS:                       # exco and teachers take attendance
-        day = s(request.query_params.get("date"), 10)
-        try:
-            day = date.fromisoformat(day).isoformat()
-        except ValueError:
-            day = date.today().isoformat()
-        with db.tx() as con:
-            t0 = _term_start(con)
-            att = db.rows(con.execute("SELECT duty, prefect_name, status FROM duty_attendance WHERE date = ?", (day,)))
-        d0 = date.fromisoformat(day)
-        out.update({"can_mark": True, "date": day, "weekday": DAYS[d0.weekday()],
-                    "week": (d0 - t0).days // 7 + 1 if t0 and d0 >= t0 else None, "term_known": t0 is not None,
-                    "attendance": {f"{a['duty']}|{a['prefect_name']}": a["status"] for a in att}})
+        out.update({"can_mark": True, "attendance": {f"{a['duty']}|{a['prefect_name']}": a["status"] for a in att}})
     return JSONResponse(out)
 
 
 @require(*MANAGERS)
 async def attendance_mark(request: Request):
     b = await body(request)
-    day, duty, who, st = s(b.get("date"), 10), s(b.get("duty"), 40), s(b.get("prefect_name"), 120), s(b.get("status"), 10)
+    day, duty, who, st = s(b.get("date"), 10), s(b.get("duty"), 40), s(b.get("prefect_name"), 120), s(b.get("status"), 20)
     try:
         date.fromisoformat(day)
     except ValueError:
         return err("Choose a date.")
-    if not duty or not who or st not in ("present", "late", "absent", ""):
+    if not duty or not who or st not in ("present", "late", "absent", "absent_valid", ""):
         return err("Choose a status for that prefect.")
     with db.tx() as con:
         con.execute("DELETE FROM duty_attendance WHERE date = ? AND duty = ? AND prefect_name = ?", (day, duty, who))
@@ -764,6 +796,8 @@ def _duty_label(key: str) -> str:
         return "RS morning duty"
     if key == "pit":
         return "PIT morning duty"
+    if key == "pit-flag":
+        return "PIT flag raising"
     if key.startswith("break:"):
         return "Break duty " + key[6:]
     return key
@@ -789,8 +823,8 @@ async def attendance_list(request: Request):
         return err("Choose a start and end date.")
     tally: dict = {}
     for r in rows:
-        t = tally.setdefault(r["prefect_name"], {"prefect_name": r["prefect_name"], "present": 0, "late": 0, "absent": 0})
-        t[r["status"]] += 1
+        t = tally.setdefault(r["prefect_name"], {"prefect_name": r["prefect_name"], "present": 0, "late": 0, "absent": 0, "valid": 0})
+        t["valid" if r["status"] == "absent_valid" else r["status"]] += 1
     people = sorted(tally.values(), key=lambda t: (-t["absent"], -t["late"], t["prefect_name"]))
     return JSONResponse({"from": frm, "to": to, "people": people, "log": rows})
 
@@ -804,7 +838,7 @@ async def attendance_csv(request: Request):
     w = csv.writer(buf)
     w.writerow(["Date", "Duty", "Prefect", "Status", "Marked by"])
     for r in rows:
-        w.writerow([r["date"], r["duty_label"], r["prefect_name"], r["status"], r["marked_by"] or ""])
+        w.writerow([r["date"], r["duty_label"], r["prefect_name"], {"absent": "absent, no valid reason", "absent_valid": "absent, valid reason"}.get(r["status"], r["status"]), r["marked_by"] or ""])
     return Response("\ufeff" + buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="ripb-duty-attendance-{frm}-to-{to}.csv"'})
 
 
@@ -840,7 +874,12 @@ async def import_roster(request: Request):
         return err("Couldn't read that file. Save it as .xlsx and try again.")
     if not (parsed["posts"] or parsed["break"] or parsed["ic"]):
         return err("No roster tabs found (RS Morning Duty, PIT Morning Duty, Break Duty, Morning Duty IC).")
-    return JSONResponse({"imported": await run_in_threadpool(importers.save_roster, parsed)})
+    res = await run_in_threadpool(importers.save_roster, parsed)
+    hit = terms.term_of(date.today(), upcoming=True)          # a roster is loaded for the term that's on, or the one about to start
+    if hit:
+        with db.tx() as con:
+            con.execute("INSERT INTO settings(key, value) VALUES ('roster_term', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (hit[0],))
+    return JSONResponse({"imported": res})
 
 
 @require(*MANAGERS)
@@ -1007,7 +1046,8 @@ async def settings_get(request: Request):
     if rp.exists():
         report = json.loads(rp.read_text())
     eng = engine()
-    return JSONResponse({"settings": st, "counts": counts, "ocr": {"engine": eng.name if eng.ok else "none", "char_model": char_model.available,
+    st = {**st, "roster_term": ",".join(sorted(_roster_terms(st)))}
+    return JSONResponse({"terms": terms.keys(), "settings": st, "counts": counts, "ocr": {"engine": eng.name if eng.ok else "none", "char_model": char_model.available,
                          "char_report": report, "dataset": dataset.stats(), "smtp": bool(config.SMTP_HOST),
                          "cloud": __import__("backend.ocr.cloudread", fromlist=["status"]).status()}})
 
@@ -1020,6 +1060,11 @@ async def settings_put(request: Request):
     with db.tx() as con:
         if b.get("vwts_rule") in ("same", "any"):
             con.execute("UPDATE settings SET value = ? WHERE key = 'vwts_rule'", (b["vwts_rule"],))
+        if "roster_term" in b:
+            v = s(b["roster_term"], 120)
+            if any(x not in terms.keys() for x in v.split(",") if x):
+                return err("Choose terms from the list.")
+            con.execute("INSERT INTO settings(key, value) VALUES ('roster_term', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (v,))
         if "term_start" in b:
             v = s(b["term_start"], 10)
             if v and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
