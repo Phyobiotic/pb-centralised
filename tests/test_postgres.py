@@ -137,3 +137,35 @@ def test_the_site_on_vercel_style_serverless():
                "PB_SECRET_KEY": "test-secret", "SUPABASE_URL": "https://x.supabase.co", "SUPABASE_SERVICE_KEY": "k"}
         r = subprocess.run([sys.executable, "-c", PRE + SERVERLESS_SCENARIO], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout[-2000:] + r.stderr[-4000:]
+
+
+RESTART_SCENARIO = r'''
+import threading
+db.init()
+with db.tx() as con:    # a roster loaded with explicit ids (the identity counter stays at 1) and a cell holding several names
+    con.execute("INSERT INTO roster_break(id, day, slot, location, prefect_name) VALUES (8, 'Mon', 'R', 'Canteen', 'Ayden Lim, Arfan Mohamed')")
+    con.execute("INSERT INTO roster_posts(id, kind, week, location, prefect_name) VALUES (5, 'flag', 1, 'Parade Square', 'A One; B Two')")
+errs = []
+def boot():
+    try: db.init()
+    except Exception as e: errs.append(repr(e))
+ts = [threading.Thread(target=boot) for _ in range(6)]
+[t.start() for t in ts]; [t.join() for t in ts]
+assert not errs, errs
+with db.tx() as con:
+    b = [r["prefect_name"] for r in db.rows(con.execute("SELECT prefect_name FROM roster_break ORDER BY prefect_name"))]
+assert b == ["Arfan Mohamed", "Ayden Lim"], b
+with db.tx() as con:   # the counter is ahead of every id, so a normal insert works
+    con.execute("INSERT INTO roster_break(day, slot, location, prefect_name) VALUES ('Tue', 'R', 'Canteen', 'New Person')")
+    con.execute("INSERT INTO roster_posts(kind, week, location, prefect_name) VALUES ('flag', 2, 'PS', 'C Three')")
+print("ok")
+'''
+
+
+def test_a_restart_on_an_existing_database_neither_deadlocks_nor_trips_the_id_counter():
+    if not available():
+        return
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off", "PB_DATABASE_URL": "postgresql://test/placeholder"}
+        r = subprocess.run([sys.executable, "-c", PRE + RESTART_SCENARIO], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout[-2000:] + r.stderr[-4000:]

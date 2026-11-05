@@ -403,29 +403,41 @@ def split_names(text) -> list[str]:
 def _split_roster_names(con):
     """Rosters loaded before names were split: give each person in a joined cell their own row, so each can be marked."""
     for table, cols in (("roster_posts", ("kind", "week", "location")), ("roster_break", ("day", "slot", "location"))):
-        for r in rows(con.execute(f"SELECT id, {', '.join(cols)}, prefect_name FROM {table}")):
-            parts = split_names(r["prefect_name"])
-            if len(parts) > 1:
-                for n in parts:
-                    con.execute(f"INSERT INTO {table}({', '.join(cols)}, prefect_name) VALUES ({', '.join('?' * (len(cols) + 1))})", (*[r[c] for c in cols], n))
-                con.execute(f"DELETE FROM {table} WHERE id = ?", (r["id"],))
+        todo = [(r, split_names(r["prefect_name"])) for r in rows(con.execute(f"SELECT id, {', '.join(cols)}, prefect_name FROM {table}"))]
+        todo = [(r, parts) for r, parts in todo if len(parts) > 1]
+        if not todo:
+            continue
+        nxt = (con.execute(f"SELECT COALESCE(MAX(id), 0) AS m FROM {table}").fetchone()["m"]) + 1
+        for r, parts in todo:
+            for n in parts:      # explicit ids: on Postgres the identity sequence can lag behind rows that were imported with ids
+                con.execute(f"INSERT INTO {table}(id, {', '.join(cols)}, prefect_name) VALUES ({', '.join('?' * (len(cols) + 2))})", (nxt, *[r[c] for c in cols], n))
+                nxt += 1
+            con.execute(f"DELETE FROM {table} WHERE id = ?", (r["id"],))
+
+
+_PG_NEW_COLUMNS = (("news", "owner_id TEXT"), ("news", "dept TEXT"), ("news", "scope TEXT NOT NULL DEFAULT 'board'"),   # a database made before these existed
+                   ("users", "admin INTEGER NOT NULL DEFAULT 0"), ("events", "meeting INTEGER NOT NULL DEFAULT 0"), ("events", "agenda TEXT"),
+                   ("users", "wc TEXT"), ("users", "wc_head INTEGER NOT NULL DEFAULT 0"))
 
 
 def init():
     if IS_PG:
         with tx() as con:
+            # Every cold-started serverless instance runs this at once. Serialise them (a transaction-level lock, which the
+            # pooler allows), and only take ALTER TABLE's heavy lock when a column is really missing.
+            con.execute("SELECT pg_advisory_xact_lock(727274)")
             con.d.run(f"CREATE SCHEMA IF NOT EXISTS {PG_SCHEMA}", None)
             con.executescript(pg_schema())
-            for col in ("owner_id TEXT", "dept TEXT", "scope TEXT NOT NULL DEFAULT 'board'"):      # a database made before announcements had an audience
-                con.execute(f"ALTER TABLE news ADD COLUMN IF NOT EXISTS {col}")
-            con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS admin INTEGER NOT NULL DEFAULT 0")
-            con.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS meeting INTEGER NOT NULL DEFAULT 0")
-            con.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS agenda TEXT")
-            con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wc TEXT")
-            con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wc_head INTEGER NOT NULL DEFAULT 0")
+            have = {(r["table_name"], r["column_name"]) for r in rows(con.execute(
+                "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = ?", (PG_SCHEMA,)))}
+            for table, col in _PG_NEW_COLUMNS:
+                if (table, col.split()[0]) not in have:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col}")
             for k, v in DEFAULT_SETTINGS.items():
                 con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT DO NOTHING", (k, v))
             _split_roster_names(con)
+            for table in ("roster_posts", "roster_break"):      # keep the identity counters ahead of the existing ids
+                con.execute(f"SELECT setval(pg_get_serial_sequence('{PG_SCHEMA}.{table}', 'id'), (SELECT COALESCE(MAX(id), 0) + 1 FROM {table}), false)")
         return
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     _allow_new_roles()
