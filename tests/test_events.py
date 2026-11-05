@@ -351,6 +351,37 @@ def test_roster_weeks_follow_the_term_calendar():
         assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
 
 
+SPLIT_SCRIPT = r'''
+import io, openpyxl
+from backend import db, importers
+db.init()
+# a joined cell, in a roster loaded before names were split, becomes one row per person when the site starts
+with db.tx() as con:
+    con.execute("INSERT INTO roster_posts(kind, week, location, prefect_name) VALUES ('rs', 1, 'Flagraisers', 'Ayden Lim Deng Yang, Arfan Mohamed Hyder Bounaparte, Xie Xinrui')")
+    con.execute("INSERT INTO roster_break(day, slot, location, prefect_name) VALUES ('Monday', '1020-1040', 'Canteen', 'Ann Tan and Bo Lim')")
+db.init()
+with db.tx() as con:
+    fl = [r["prefect_name"] for r in db.rows(con.execute("SELECT prefect_name FROM roster_posts WHERE location = 'Flagraisers' ORDER BY prefect_name"))]
+    br = sorted(r["prefect_name"] for r in db.rows(con.execute("SELECT prefect_name FROM roster_break")))
+assert fl == ["Arfan Mohamed Hyder Bounaparte", "Ayden Lim Deng Yang", "Xie Xinrui"], fl
+assert br == ["Ann Tan", "Bo Lim"], br
+# and a new spreadsheet is split on the way in
+wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Morning duty"
+ws.append(["Week", "Flagraisers"]); ws.append(["Week 1", "Ayden Lim Deng Yang\nArfan Mohamed Hyder Bounaparte; Xie Xinrui"])
+buf = io.BytesIO(); wb.save(buf)
+got = importers.parse_roster(buf.getvalue())["posts"]
+assert [p["prefect_name"] for p in got] == ["Ayden Lim Deng Yang", "Arfan Mohamed Hyder Bounaparte", "Xie Xinrui"], got
+print("ok")
+'''
+
+
+def test_a_cell_with_several_names_gives_each_person_their_own_row():
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "PB_DATA_DIR": d, "PB_CLOUD_READER": "off"}
+        r = subprocess.run([sys.executable, "-c", SPLIT_SCRIPT], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
 MEET_SCRIPT = r'''
 from starlette.testclient import TestClient
 from backend import cli, db

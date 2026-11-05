@@ -392,6 +392,25 @@ def pg_schema() -> str:
     return t + "\nCREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users (lower(email));"
 
 
+_NAME_SEP = re.compile(r"\s*(?:[\n\r;,]|\s&\s|\s+/\s+|\s+and\s+)\s*", re.I)
+
+
+def split_names(text) -> list[str]:
+    """One spreadsheet cell can hold several names ("Ayden Lim, Arfan Mohamed, Xie Xinrui" or one per line): one entry per person."""
+    return [n for n in (x.strip() for x in _NAME_SEP.split(str(text or ""))) if len(n) >= 2 and n not in ("/", "-")]
+
+
+def _split_roster_names(con):
+    """Rosters loaded before names were split: give each person in a joined cell their own row, so each can be marked."""
+    for table, cols in (("roster_posts", ("kind", "week", "location")), ("roster_break", ("day", "slot", "location"))):
+        for r in rows(con.execute(f"SELECT id, {', '.join(cols)}, prefect_name FROM {table}")):
+            parts = split_names(r["prefect_name"])
+            if len(parts) > 1:
+                for n in parts:
+                    con.execute(f"INSERT INTO {table}({', '.join(cols)}, prefect_name) VALUES ({', '.join('?' * (len(cols) + 1))})", (*[r[c] for c in cols], n))
+                con.execute(f"DELETE FROM {table} WHERE id = ?", (r["id"],))
+
+
 def init():
     if IS_PG:
         with tx() as con:
@@ -406,6 +425,7 @@ def init():
             con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wc_head INTEGER NOT NULL DEFAULT 0")
             for k, v in DEFAULT_SETTINGS.items():
                 con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT DO NOTHING", (k, v))
+            _split_roster_names(con)
         return
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     _allow_new_roles()
@@ -422,6 +442,7 @@ def init():
                 pass
         for k, v in DEFAULT_SETTINGS.items():
             con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
+        _split_roster_names(con)
 
 
 def settings(con) -> dict:

@@ -972,7 +972,7 @@ async function pageRosters(el) {
   let html = "";
   if (RO_TAB === "mine") html = d.mine.length ? tbl(["When", "Duty", "Where"], d.mine.map(m => [esc(m.when), esc(m.duty), esc(m.where)])) : (d.posts.length || d.break.length || d.ic.length ? `<p class="muted">You're not on this roster, or your name is spelt differently there than on your account (${esc(ME.name)}).</p>` : `<p class="muted">No roster has been loaded yet.${isManager() ? ` Import it in <a href="#admin">Admin</a> → Name list & rosters.` : " Ask an exco member to import it."}</p>`);
   else if (RO_TAB === "rs" || RO_TAB === "pit") {
-    const byLoc = {}; d.posts.filter(p => p.kind === RO_TAB && p.week === RO_WEEK).forEach(p => (byLoc[p.location] ||= []).push(RO_TAB === "rs" && isFlag(p) ? (markOn ? `<span class="who"><span>${esc(p.prefect_name)}</span></span>` : esc(p.prefect_name)) : who(RO_TAB, p.prefect_name)));
+    const byLoc = {}; d.posts.filter(p => p.kind === RO_TAB && p.week === RO_WEEK).forEach(p => (byLoc[p.location] ||= []).push(RO_TAB === "rs" && isFlag(p) ? (markOn ? `<span class="dwho"><span>${esc(p.prefect_name)}</span></span>` : esc(p.prefect_name)) : who(RO_TAB, p.prefect_name)));
     html = dateBar + `<label id="wk-field">Week<select id="wk">${weeks.map(w => `<option ${w === RO_WEEK ? "selected" : ""}>${w}</option>`).join("")}</select></label>` + tbl(["Post", "Prefects"], Object.entries(byLoc).map(([l, n]) => [esc(l), n.join(mark && !weekend ? "" : ", ")]));
     if (RO_TAB === "pit") {                                  // the flag raisers do it during PIT, so their attendance is taken here, not for everyone on PIT duty
       const fr = d.posts.filter(p => p.kind === "rs" && isFlag(p) && p.week === RO_WEEK);
@@ -982,7 +982,7 @@ async function pageRosters(el) {
     if (wrongWeek) html += `<p class="small muted">Showing week ${RO_WEEK}; ${esc(RO_DATE)} is in week ${d.week}, so attendance is hidden here.</p>`;
   } else if (RO_TAB === "break") {
     const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
-    html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(day === d.weekday && markOn ? `<span class="who"><span>${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span></span>${markOn ? ctl("break:" + x.slot, x.prefect_name, "") : ""}</span>` : `${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
+    html = days.map(day => { const rows = d.break.filter(x => x.day === day); if (!rows.length) return ""; const slots = {}; rows.forEach(x => (slots[x.slot] ||= []).push(day === d.weekday && markOn ? `<span class="dwho"><span>${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span></span>${markOn ? ctl("break:" + x.slot, x.prefect_name, "") : ""}</span>` : `${esc(x.prefect_name)} <span class="small muted">${esc(x.location)}</span>`));
       return `<h3>${day}</h3>` + tbl(["Time", "Prefects"], Object.entries(slots).sort().map(([s, n]) => [esc(s), n.join("<br>")])); }).join("") || tbl([], []);
     html = dateBar + html;
   } else if (RO_TAB === "att") {

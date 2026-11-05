@@ -99,10 +99,11 @@ def _week(v) -> int | None:
 
 
 def _names(v) -> list[str]:
-    t = _s(v)
-    if not t or t.startswith("=") or len(t) < 2 or t in ("/", "-"):
+    """The people in one cell. Line breaks, commas and semicolons separate them, so split before whitespace is tidied (a cell with
+    one name per line used to be squashed into a single long name, and nobody in it could be marked)."""
+    if v is None or str(v).strip().startswith("="):
         return []
-    return [t]
+    return [n for part in db.split_names(str(v)) if (n := _s(part)) and len(n) >= 2 and n not in ("/", "-")]
 
 
 def parse_roster(data: bytes):
