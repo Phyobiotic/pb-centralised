@@ -8,3 +8,6 @@ __pycache__/
 backend/ocr/templates/*_check.png
 *.log
 /public/
+
+.vercel
+.env*
